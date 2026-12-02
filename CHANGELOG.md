@@ -4,6 +4,10 @@
 
 ### Added
 
+- **Image builder: package `net.nxe`.** The NT-style account command ships in
+  `C:\NeoDOS\System\Tools` so `NET USER` works after logging on as an
+  administrator (NeoDOS #792 follow-up).
+
 - **`neodev rdp` launches a local RDP client against the VM's VRDE endpoint.**
   It reuses `[virtualbox] vrde_address` / `vrde_port`, maps wildcard bind
   addresses to loopback, and selects `sdl-freerdp`, the Remmina Flatpak or
