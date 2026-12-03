@@ -36,6 +36,7 @@ pub fn clean(cfg: &Config, disc: &Discovery, opts: &CleanOptions) -> Result<()> 
         remove_if_exists(&root.join("data/neodos_image.img"));
         remove_if_exists(&root.join("data/neodos_image2.img"));
         remove_if_exists(&root.join("data/system.hiv"));
+        remove_if_exists(&root.join("data/software.hiv"));
     }
 
     if opts.should_clean(opts.nem) || opts.all {

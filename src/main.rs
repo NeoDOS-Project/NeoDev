@@ -508,6 +508,7 @@ fn cmd_image(
     }
 
     image::generate_registry_hive(cfg, enable_tests, enable_network_test)?;
+    image::generate_software_hive(cfg)?;
     let fs_image = cfg.neodos_root.join("data").join("neodos_image.img");
     image::build_ne2_image(cfg, disc, &fs_image, label, blocks, !no_build)?;
     let esp_image = image::create_esp_image(cfg)?;
