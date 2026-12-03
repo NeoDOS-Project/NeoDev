@@ -660,6 +660,11 @@ fn collect_files(cfg: &Config, _disc: &Discovery) -> Result<Vec<FileEntry>> {
         let content = std::fs::read(&software_path)?;
         files.push(FileEntry { name: "/NeoDOS/System/config/SOFTWARE.hiv".into(), content, mode: MODE_FILE | PERM_R, is_dir: false });
     }
+    let user_path = root.join("data").join("user.hiv");
+    if user_path.exists() {
+        let content = std::fs::read(&user_path)?;
+        files.push(FileEntry { name: "/NeoDOS/System/config/USER.hiv".into(), content, mode: MODE_FILE | PERM_R, is_dir: false });
+    }
 
     // A single NE2 directory leaf holds ~28 entries (4096 B block, 8 B header,
     // then 4 + len(name) + 128 B per entry).  Keep each group under that
@@ -1028,6 +1033,23 @@ pub fn generate_software_hive(cfg: &Config) -> Result<()> {
         anyhow::bail!("SOFTWARE hive generation failed");
     }
     println!("{} SOFTWARE.HIV: {}", "[✓]".bold().green(), output.display());
+    Ok(())
+}
+
+pub fn generate_user_hive(cfg: &Config) -> Result<()> {
+    println!("{} Generating USER.HIV registry hive...", "[*]".bold().cyan());
+    ensure_gen_hiv(cfg)?;
+    let gen_hiv = cfg.neodos_root.join("tools").join("gen-hiv").join("target").join("release").join("gen-hiv");
+    let output = cfg.neodos_root.join("data").join("user.hiv");
+    let status = Command::new(&gen_hiv)
+        .arg(&output)
+        .arg("--user")
+        .status()
+        .context("Failed to run gen-hiv --user")?;
+    if !status.success() {
+        anyhow::bail!("USER hive generation failed");
+    }
+    println!("{} USER.HIV: {}", "[✓]".bold().green(), output.display());
     Ok(())
 }
 
