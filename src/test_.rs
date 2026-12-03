@@ -14,6 +14,11 @@ pub struct TestOptions {
     pub iterations: u32,
     pub timeout: u64,
     pub backend: String,
+    /// Rebuild `disk_image.img` from the build artifacts before every
+    /// iteration. Tests mount the volume read-write and leave it mutated (and
+    /// dirty after a panic), so reusing the disk made runs order-dependent and
+    /// turned a single bad boot into a cascade of unrelated failures.
+    pub fresh_disk: bool,
 }
 
 pub struct TestResult {
@@ -26,7 +31,7 @@ pub struct TestResult {
     pub panics: Vec<String>,
 }
 
-pub fn run_tests(cfg: &Config, opts: &TestOptions) -> Result<TestResult> {
+pub fn run_tests(cfg: &Config, disc: &Discovery, opts: &TestOptions) -> Result<TestResult> {
     println!("{} NeoDOS Test Runner", "[*]".bold().cyan());
     println!("  Backend: {}", opts.backend);
     println!();
@@ -35,11 +40,40 @@ pub fn run_tests(cfg: &Config, opts: &TestOptions) -> Result<TestResult> {
         if opts.iterations > 1 {
             println!("{} Iteration {}/{}", "[*]".bold().cyan(), iter, opts.iterations);
         }
+        if opts.fresh_disk {
+            refresh_disk_image(cfg, disc)?;
+        }
         let result = run_single_test(cfg, opts)?;
         if iter < opts.iterations { println!(); }
         if iter == opts.iterations || !result.kernel_tests_passed { return Ok(result); }
     }
     unreachable!()
+}
+
+/// Rebuild the boot disk from the current build artifacts, with the test hive
+/// enabled, so each run starts from the same pristine filesystem.
+fn refresh_disk_image(cfg: &Config, disc: &Discovery) -> Result<()> {
+    println!("{} Refreshing disk image from build artifacts...", "[*]".bold().cyan());
+    let _backup = image::generate_test_hive(cfg, false)?;
+    let result = (|| -> Result<()> {
+        let (esp_size, neodos_size, blocks) = crate::resolve_image_sizes(cfg, None, None, None);
+        let mut image_cfg = cfg.clone();
+        image_cfg.esp_size_mb = esp_size;
+        image_cfg.neodos_size_mb = neodos_size;
+        let fs_image = cfg.neodos_root.join("data").join("neodos_image.img");
+        image::build_ne2_image(&image_cfg, disc, &fs_image, "NEODOS", blocks, false)?;
+        let esp_image = image::create_esp_image(&image_cfg)?;
+        image::create_gpt_image(
+            &image_cfg,
+            &esp_image,
+            &fs_image,
+            &cfg.neodos_root.join("disk_image.img"),
+        )?;
+        let _ = std::fs::remove_file(&esp_image);
+        Ok(())
+    })();
+    image::restore_hive(cfg)?;
+    result
 }
 
 fn run_single_test(cfg: &Config, opts: &TestOptions) -> Result<TestResult> {
