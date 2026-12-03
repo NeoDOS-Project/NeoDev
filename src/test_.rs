@@ -61,7 +61,10 @@ fn refresh_disk_image(cfg: &Config, disc: &Discovery) -> Result<()> {
         image_cfg.esp_size_mb = esp_size;
         image_cfg.neodos_size_mb = neodos_size;
         let fs_image = cfg.neodos_root.join("data").join("neodos_image.img");
-        image::build_ne2_image(&image_cfg, disc, &fs_image, "NEODOS", blocks, false)?;
+        // `true` rebuilds the NEM drivers instead of packaging whatever stale
+        // copies sit in data/nem_bin. A stale rtc.nem from September silently
+        // made ob_set_datetime_rtc_write_acks the only failing test.
+        image::build_ne2_image(&image_cfg, disc, &fs_image, "NEODOS", blocks, true)?;
         let esp_image = image::create_esp_image(&image_cfg)?;
         image::create_gpt_image(
             &image_cfg,
