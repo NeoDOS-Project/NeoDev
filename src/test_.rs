@@ -553,7 +553,69 @@ fn strip_ansi(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{analyze_results, dhcp_test_complete, dhcp_test_passed};
+    use super::{analyze_results, dhcp_test_complete, dhcp_test_passed, flush_pending, userland_suites_finished};
+
+    fn lines(text: &str) -> Vec<String> {
+        text.lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn localized_command_failure_is_not_reported_as_pass() {
+        let result = analyze_results(&lines(
+            "All 1114 kernel tests passed.\n\
+             ALL_TESTS_COMPLETE\n\
+             CMDTEST_DEL: FAIL\n\
+             ALGUNAS_PRUEBAS_FALLARON\n\
+             PRUEBA_CMDTEST_COMPLETADA\n\
+             PRUEBAS_SHELL_SUPERADAS\n\
+             PRUEBA_SHTEST_COMPLETADA\n\
+             C:\\>",
+        )).unwrap();
+        assert!(result.kernel_tests_passed);
+        assert!(!result.command_tests_passed);
+        assert!(result.shell_tests_passed);
+    }
+
+    #[test]
+    fn localized_pass_markers_are_accepted_in_all_locales() {
+        for (cmd, sh) in [
+            ("ALL_COMMAND_TESTS_PASSED", "SHELL_TESTS_PASSED"),
+            ("TODAS_LAS_PRUEBAS_SUPERADAS", "PRUEBAS_SHELL_SUPERADAS"),
+            ("TOTES_LES_PROVES_SUPERADES", "PROVES_SHELL_SUPERADES"),
+        ] {
+            let text = format!("All 1114 kernel tests passed.\n{cmd}\n{sh}\n");
+            let result = analyze_results(&lines(&text)).unwrap();
+            assert!(result.command_tests_passed, "cmd marker: {cmd}");
+            assert!(result.shell_tests_passed, "sh marker: {sh}");
+        }
+    }
+
+    #[test]
+    fn completed_kernel_suite_without_summary_line_passes() {
+        // The summary line can be split across serial reads; the completion
+        // marker plus no known failures is enough.
+        let result = analyze_results(&lines("ALL_TESTS_COMPLETE")).unwrap();
+        assert!(result.kernel_tests_passed);
+    }
+
+    #[test]
+    fn userland_finish_requires_both_markers_or_prompt() {
+        let both = lines("PRUEBA_CMDTEST_COMPLETADA\nPRUEBA_SHTEST_COMPLETADA");
+        assert!(userland_suites_finished(&both));
+        let only_cmd = lines("PRUEBA_CMDTEST_COMPLETADA");
+        assert!(!userland_suites_finished(&only_cmd));
+        let prompt = lines("C:\\>");
+        assert!(userland_suites_finished(&prompt));
+    }
+
+    #[test]
+    fn pending_partial_line_is_flushed_whole() {
+        let mut pending = String::from("PRUEBA_CMDTEST_COMPLETADA");
+        let mut out = Vec::new();
+        flush_pending(&mut pending, &mut out);
+        assert_eq!(out, vec!["PRUEBA_CMDTEST_COMPLETADA"]);
+        assert!(pending.is_empty());
+    }
 
     #[test]
     fn dhcp_markers_match_every_shipped_locale() {
