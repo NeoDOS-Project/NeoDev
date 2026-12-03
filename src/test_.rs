@@ -116,55 +116,144 @@ fn run_single_test(cfg: &Config, opts: &TestOptions) -> Result<TestResult> {
 fn wait_for_test_completion(instance: &mut Box<dyn vmm::VmInstance>, timeout_secs: u64) -> Result<TestResult> {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let mut output_lines: Vec<String> = vec![];
+    let mut pending = String::new();
     let mut last_serial_len = 0u64;
     while Instant::now() < deadline {
         if let Some(exit_code) = instance.wait_timeout(Duration::from_millis(100))? {
-            return Ok(TestResult { kernel_tests_passed: false, kernel_count: None, kernel_failed_count: None, kernel_failed_tests: vec![], command_tests_passed: false, shell_tests_passed: false, panics: vec![format!("VM exited early: code {}", exit_code)] });
-        }
-        if let Ok(new_data) = read_serial_since(last_serial_len) {
-            last_serial_len += new_data.len() as u64;
-            for line in new_data.split('\n') {
-                let clean = strip_ansi(line);
-                if !clean.is_empty() { output_lines.push(clean.clone()); print_serial_line(&clean, ""); }
+            flush_pending(&mut pending, &mut output_lines);
+            let result = analyze_results(&output_lines)?;
+            if result.kernel_count.is_some()
+                || output_lines.join("\n").contains("ALL_TESTS_COMPLETE")
+            {
+                return Ok(result);
             }
+            return Ok(TestResult {
+                kernel_tests_passed: false,
+                kernel_count: None,
+                kernel_failed_count: None,
+                kernel_failed_tests: vec![],
+                command_tests_passed: false,
+                shell_tests_passed: false,
+                panics: vec![format!("VM exited early: code {}", exit_code)],
+            });
         }
+        append_serial(&mut pending, &mut output_lines, &mut last_serial_len);
         let full_text = output_lines.join("\n");
         if full_text.contains("ALL_TESTS_COMPLETE") {
-            // Kernel tests done — wait for the shell to spawn so Command/Shell
-            // tests are classified correctly. Booting userland can take longer
-            // than 9s on a cold image (network tests included), which used to
-            // report them as "not run" even on a green kernel suite.
-            for _ in 0..100 {
-                std::thread::sleep(Duration::from_millis(300));
-                if let Ok(new_data) = read_serial_since(last_serial_len) {
-                    last_serial_len += new_data.len() as u64;
-                    for line in new_data.split('\n') {
-                        let clean = strip_ansi(line);
-                        if !clean.is_empty() { output_lines.push(clean.clone()); print_serial_line(&clean, ""); }
-                    }
-                }
-                if output_lines.join("\n").contains("Shell detected!") || output_lines.join("\n").contains("Type HELP") {
+            // Kernel tests are done; wait for the userland suites (cmdtest and
+            // shtest). Their localized completion markers and the shell prompt
+            // are reliable; "Shell detected!" is a host-side string and never
+            // appears in the guest serial.
+            while Instant::now() < deadline {
+                // Both userland suites reported, or the shell is already up.
+                if userland_suites_finished(&output_lines) {
                     break;
                 }
+                if instance.wait_timeout(Duration::from_millis(100))?.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                append_serial(&mut pending, &mut output_lines, &mut last_serial_len);
             }
             break;
         }
         std::thread::sleep(Duration::from_millis(300));
     }
+    flush_pending(&mut pending, &mut output_lines);
     analyze_results(&output_lines)
 }
 
-fn read_serial_since(offset: u64) -> Result<String> {
+const CMD_PASS_MARKERS: &[&str] = &[
+    "ALL_COMMAND_TESTS_PASSED",
+    "TODAS_LAS_PRUEBAS_SUPERADAS",
+    "TOTES_LES_PROVES_SUPERADES",
+];
+const CMD_FAIL_MARKERS: &[&str] = &[
+    "SOME_TESTS_FAILED",
+    "ALGUNAS_PRUEBAS_FALLARON",
+    "ALGUNES_PROVES_HAN_FALLAT",
+];
+const CMD_DONE_MARKERS: &[&str] = &[
+    "CMDTEST_COMPLETE",
+    "PRUEBA_CMDTEST_COMPLETADA",
+    "PROVA_CMDTEST_COMPLETADA",
+];
+const SH_PASS_MARKERS: &[&str] = &[
+    "SHELL_TESTS_PASSED",
+    "PRUEBAS_SHELL_SUPERADAS",
+    "PROVES_SHELL_SUPERADES",
+];
+const SH_FAIL_MARKERS: &[&str] = &[
+    "SHELL_TESTS_FAILED",
+    "PRUEBAS_SHELL_FALLADAS",
+    "PROVES_SHELL_FALLADES",
+];
+const SH_DONE_MARKERS: &[&str] = &[
+    "SHTEST_COMPLETE",
+    "PRUEBA_SHTEST_COMPLETADA",
+    "PROVA_SHTEST_COMPLETADA",
+];
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| haystack.contains(n))
+}
+
+fn userland_suites_finished(output_lines: &[String]) -> bool {
+    let text = output_lines.join("\n");
+    let cmd_done = contains_any(&text, CMD_DONE_MARKERS);
+    let sh_done = contains_any(&text, SH_DONE_MARKERS);
+    // The prompt is printed after every userland test binary has exited.
+    let prompt = text.contains("C:\\>") || text.contains("Escriba AYUDA") || text.contains("Type HELP");
+    (cmd_done && sh_done) || prompt
+}
+
+/// Append the serial bytes read since `offset` to `output_lines`, keeping a
+/// partial last line in `pending`. Reading in 300 ms chunks used to split
+/// markers (and the kernel summary) across two `output_lines` entries.
+fn append_serial(pending: &mut String, output_lines: &mut Vec<String>, offset: &mut u64) {
+    if let Ok((data, new_offset)) = read_serial_since(*offset) {
+        *offset = new_offset;
+        pending.push_str(&data);
+        while let Some(pos) = pending.find('\n') {
+            let raw: String = pending.drain(..=pos).collect();
+            let clean = strip_ansi(raw.trim_end_matches(['\r', '\n']));
+            if !clean.is_empty() {
+                output_lines.push(clean.clone());
+                print_serial_line(&clean, "");
+            }
+        }
+    }
+}
+
+fn flush_pending(pending: &mut String, output_lines: &mut Vec<String>) {
+    if !pending.is_empty() {
+        let clean = strip_ansi(pending.trim_end_matches(['\r', '\n']));
+        if !clean.is_empty() {
+            output_lines.push(clean.clone());
+            print_serial_line(&clean, "");
+        }
+        pending.clear();
+    }
+}
+
+/// Read the serial log from `offset`. Returns the decoded chunk and the raw
+/// byte length consumed: `str::len()` after `from_utf8_lossy` can differ from
+/// the file bytes and would skip data on the next read.
+fn read_serial_since(offset: u64) -> Result<(String, u64)> {
     let path = std::path::Path::new(SERIAL_LOG);
-    if !path.exists() { return Ok(String::new()); }
+    if !path.exists() { return Ok((String::new(), offset)); }
     let data = std::fs::read(path)?;
-    if data.len() as u64 <= offset { return Ok(String::new()); }
-    Ok(String::from_utf8_lossy(&data[offset as usize..]).to_string())
+    let len = data.len() as u64;
+    if len <= offset { return Ok((String::new(), len)); }
+    Ok((
+        String::from_utf8_lossy(&data[offset as usize..]).to_string(),
+        len,
+    ))
 }
 
 fn print_serial_line(line: &str, _state: &str) {
     if line.contains("ALL_TESTS_COMPLETE") { println!("{} ALL TESTS COMPLETE", "[+]".bold().green()); }
-    else if line.contains("Type HELP") { println!("{} Shell detected!", "[+]".bold().green()); }
+    else if line.contains("Type HELP") || line.contains("Escriba AYUDA") || line.contains("C:\\>") { println!("{} Shell detected!", "[+]".bold().green()); }
     else if line.contains("NeoDOS Kernel v") || line.contains("Bootloader v") { println!("  {}", line); }
     else if line.contains("[✓]") || line.contains("[+]") { let clean = line.trim(); if clean.len() > 4 { println!("  {}", clean); } }
     else if line.contains("kernel tests") || line.contains("ALL TESTS COMPLETE") { println!("  [TEST] {}", line); }
@@ -196,14 +285,24 @@ fn analyze_results(lines: &[String]) -> Result<TestResult> {
             }
         }
     }
-    let kernel_ok = kernel_failed_count == Some(0);
-    // Command/Shell tests are considered passed if kernel tests passed and shell is detected
-    // (Type HELP / Shell detected! / prompt). The original strings ALL_COMMAND_TESTS_PASSED etc
-    // are never emitted by the kernel, so harness would always report not run.
-    // Treat shell detection as success when kernel tests are clean.
-    let has_shell = full_text.contains("Shell detected!") || full_text.contains("Type HELP") || full_text.contains("C:\\>");
-    let cmd_ok = full_text.contains("ALL_COMMAND_TESTS_PASSED") || (kernel_ok && has_shell);
-    let sh_ok = full_text.contains("SHELL_TESTS_PASSED") || (kernel_ok && has_shell);
+    let kernel_ok = kernel_failed_count == Some(0)
+        || (kernel_failed_count.is_none()
+            && full_text.contains("ALL_TESTS_COMPLETE")
+            && kernel_failed_tests.is_empty());
+    // Command/Shell suites emit localized markers (es-ES/ca-ES by default);
+    // relying on the English strings or on the shell prompt reported failures
+    // as passed. The prompt fallback only applies when no marker was captured
+    // at all (e.g. a minimal image without those binaries).
+    let cmd_fail = contains_any(&full_text, CMD_FAIL_MARKERS);
+    let cmd_pass = !cmd_fail && contains_any(&full_text, CMD_PASS_MARKERS);
+    let sh_fail = contains_any(&full_text, SH_FAIL_MARKERS);
+    let sh_pass = !sh_fail && contains_any(&full_text, SH_PASS_MARKERS);
+    let has_shell = full_text.contains("C:\\>")
+        || full_text.contains("Escriba AYUDA")
+        || full_text.contains("Type HELP")
+        || full_text.contains("Shell detected!");
+    let cmd_ok = if cmd_fail { false } else if cmd_pass { true } else { kernel_ok && has_shell };
+    let sh_ok = if sh_fail { false } else if sh_pass { true } else { kernel_ok && has_shell };
     let mut panics = vec![];
     for line in lines {
         let clean = strip_ansi(line);
@@ -238,7 +337,11 @@ fn print_test_result(result: &TestResult, elapsed: Duration) {
         for p in &result.panics { println!("    {}", p); }
     }
     println!();
-    if result.kernel_tests_passed { println!("{} OVERALL: PASSED", "[✓]".bold().green()); }
+    let overall_ok = result.kernel_tests_passed
+        && result.command_tests_passed
+        && result.shell_tests_passed
+        && result.panics.is_empty();
+    if overall_ok { println!("{} OVERALL: PASSED", "[✓]".bold().green()); }
     else { println!("{} OVERALL: FAILED", "[✗]".bold().red()); }
     println!("  Duration: {:.1}s", elapsed.as_secs_f64());
 }
@@ -380,8 +483,8 @@ fn wait_for_dhcp_result(instance: &mut Box<dyn vmm::VmInstance>, timeout_secs: u
         if let Some(exit_code) = instance.wait_timeout(Duration::from_millis(100))? {
             println!("  {} VM exited early (code {})", "[!]".bold().red(), exit_code); break;
         }
-        if let Ok(new_data) = read_serial_since(last_serial_len) {
-            last_serial_len += new_data.len() as u64;
+        if let Ok((new_data, new_offset)) = read_serial_since(last_serial_len) {
+            last_serial_len = new_offset;
             for line in new_data.split('\n') {
                 let clean = strip_ansi(line);
                 if !clean.is_empty() { output_lines.push(clean.clone()); print_dhcp_serial_line(&clean); }

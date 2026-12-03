@@ -632,8 +632,12 @@ fn cmd_test(
     };
 
     let result = test_::run_tests(&cfg, disc, &opts)?;
-    if !result.kernel_tests_passed {
-        anyhow::bail!("Kernel tests failed");
+    if !result.kernel_tests_passed
+        || !result.command_tests_passed
+        || !result.shell_tests_passed
+        || !result.panics.is_empty()
+    {
+        anyhow::bail!("Tests failed");
     }
     Ok(())
 }
