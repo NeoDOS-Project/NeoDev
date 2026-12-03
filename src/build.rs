@@ -121,6 +121,7 @@ pub fn build_nxl_libs(disc: &Discovery) -> Result<Vec<(String, bool)>> {
                 "libmath" => "libmath.nxl".to_string(),
                 "libconsole" => "console.nxl".to_string(),
                 "libnet" => "net.nxl".to_string(),
+                "libi18n" => "i18n.nxl".to_string(),
                 _ => format!("{}.nxl", project.name),
             };
             let dst = project.path.parent().unwrap().join(&nxl_name);
