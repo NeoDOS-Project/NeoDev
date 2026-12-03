@@ -4,6 +4,10 @@
 
 ### Added
 
+- **`i18n.nxl` keeps its design name when packaged.** `libi18n-nxl` builds the
+  NXL, but the image now ships it as `i18n.nxl`, matching
+  `library_path("i18n")` and the ABI documentation (NeoDOS #882).
+
 - **Deterministic NE2 image layout.** Directory nodes are sorted by depth and
   path and file extents by name, so the same inputs produce the same LBAs.
   Hash-map iteration order used to change the layout on every build, which
