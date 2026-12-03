@@ -130,9 +130,11 @@ fn wait_for_test_completion(instance: &mut Box<dyn vmm::VmInstance>, timeout_sec
         }
         let full_text = output_lines.join("\n");
         if full_text.contains("ALL_TESTS_COMPLETE") {
-            // Kernel tests done — wait a bit for shell to spawn and become detectable
-            // so Command/Shell tests can be correctly classified (has_shell)
-            for _ in 0..30 {
+            // Kernel tests done — wait for the shell to spawn so Command/Shell
+            // tests are classified correctly. Booting userland can take longer
+            // than 9s on a cold image (network tests included), which used to
+            // report them as "not run" even on a green kernel suite.
+            for _ in 0..100 {
                 std::thread::sleep(Duration::from_millis(300));
                 if let Ok(new_data) = read_serial_since(last_serial_len) {
                     last_serial_len += new_data.len() as u64;
