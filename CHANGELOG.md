@@ -4,6 +4,16 @@
 
 ### Added
 
+- **Deterministic NE2 image layout.** Directory nodes are sorted by depth and
+  path and file extents by name, so the same inputs produce the same LBAs.
+  Hash-map iteration order used to change the layout on every build, which
+  turned layout-dependent filesystem bugs into unreproducible failures.
+
+- **Fresh test disk per iteration.** `neodev test` rebuilds the test hive and
+  the NE2/ESP/GPT images from the build artifacts (including fresh NEM
+  drivers) before each run, so a mutated or panic-dirty `disk_image.img` no
+  longer contaminates the next run. `--keep-disk` keeps the old behaviour.
+
 - **Image builder: package `net.nxe`.** The NT-style account command ships in
   `C:\NeoDOS\System\Tools` so `NET USER` works after logging on as an
   administrator (NeoDOS #792 follow-up).
@@ -43,6 +53,13 @@
   of `System/Tools` also avoids the image-layout bug tracked in NeoDOS #792.
 
 ### Fixed
+
+- **Serial result parsing keeps lines and locales intact.** The test runner
+  now buffers partial lines, advances by raw bytes, understands the cmdtest/
+  shtest markers in en-US, es-ES and ca-ES, keeps results captured before an
+  early VM exit and only reports `OVERALL: PASSED` when command and shell
+  suites also passed. A failing `ALGUNAS_PRUEBAS_FALLARON` used to be hidden
+  behind the shell prompt.
 
 - **`shell send` types shifted keys correctly (#52).** QEMU keys joined with
   `-` are a chord, so batching a whole line left `shift` held after a shifted

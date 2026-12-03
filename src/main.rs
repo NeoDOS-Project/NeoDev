@@ -605,6 +605,7 @@ fn effective_headless(cli: Option<bool>, cfg: &config::Config, backend: &str) ->
     cli.unwrap_or(backend == "virtualbox" && cfg.vbox_headless)
 }
 
+#[allow(clippy::too_many_arguments)] // CLI dispatch: one flag per argument
 fn cmd_test(
     cfg: &config::Config,
     disc: &discovery::Discovery,
