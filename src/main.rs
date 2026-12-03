@@ -172,6 +172,10 @@ enum Commands {
         /// Test timeout in seconds
         #[arg(long, default_value_t = 180)]
         timeout: u64,
+        /// Reuse the current disk_image.img instead of rebuilding it before
+        /// every iteration (tests leave the volume mutated)
+        #[arg(long)]
+        keep_disk: bool,
         /// Hypervisor backend (default from config)
         #[arg(long)]
         backend: Option<String>,
@@ -372,8 +376,8 @@ fn main() -> Result<()> {
         Commands::Run { storage, net, kvm, gdb, bdm, headless, serial, backend } =>
             cmd_run(&cfg, storage, net.as_deref(), *kvm, *gdb, *bdm, *headless, serial.as_deref(), backend.as_deref()),
         Commands::Rdp { .. } => unreachable!("RDP is dispatched before project discovery"),
-        Commands::Test { storage, kvm, iterations, timeout, backend } =>
-            cmd_test(&cfg, storage, *kvm, *iterations, *timeout, backend.as_deref()),
+        Commands::Test { storage, kvm, iterations, timeout, keep_disk, backend } =>
+            cmd_test(&cfg, &disc, storage, *kvm, *iterations, *timeout, *keep_disk, backend.as_deref()),
         Commands::Dhcp { backend, timeout } =>
             cmd_dhcp(&cfg, &disc, backend.as_deref(), *timeout),
         Commands::Clean { all, kernel, bootloader, userbin, nxl, nem, images } =>
@@ -601,9 +605,12 @@ fn effective_headless(cli: Option<bool>, cfg: &config::Config, backend: &str) ->
     cli.unwrap_or(backend == "virtualbox" && cfg.vbox_headless)
 }
 
+#[allow(clippy::too_many_arguments)] // CLI dispatch: one flag per argument
 fn cmd_test(
     cfg: &config::Config,
-    storage_str: &str, kvm: bool, iterations: u32, timeout: u64, backend: Option<&str>,
+    disc: &discovery::Discovery,
+    storage_str: &str, kvm: bool, iterations: u32, timeout: u64, keep_disk: bool,
+    backend: Option<&str>,
 ) -> Result<()> {
     use vmm::StorageMode;
     let storage = match storage_str {
@@ -622,11 +629,16 @@ fn cmd_test(
     let opts = test_::TestOptions {
         storage, iterations, timeout,
         backend: actual_backend.to_string(),
+        fresh_disk: !keep_disk,
     };
 
-    let result = test_::run_tests(&cfg, &opts)?;
-    if !result.kernel_tests_passed {
-        anyhow::bail!("Kernel tests failed");
+    let result = test_::run_tests(&cfg, disc, &opts)?;
+    if !result.kernel_tests_passed
+        || !result.command_tests_passed
+        || !result.shell_tests_passed
+        || !result.panics.is_empty()
+    {
+        anyhow::bail!("Tests failed");
     }
     Ok(())
 }

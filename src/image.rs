@@ -318,7 +318,15 @@ pub fn build_ne2_image(cfg: &Config, disc: &Discovery, output: &Path, label: &st
     }
 
     let mut dir_paths: Vec<&String> = dir_tree.keys().collect();
-    dir_paths.sort_by_key(|k| k.matches('/').count());
+    // Deterministic layout: depth first, then path. A HashMap iteration order
+    // made the LBA assignment change on every build, which exposed
+    // layout-dependent FS/runtime corruption and made failures unreproducible.
+    dir_paths.sort_by(|a, b| {
+        a.matches('/')
+            .count()
+            .cmp(&b.matches('/').count())
+            .then_with(|| a.as_str().cmp(b.as_str()))
+    });
 
     // ── Directory layout (multi-leaf, NeoDOS #396) ─────────────────
     // Each directory is a B-tree: one or more leaf nodes (type 1) plus, if the
@@ -391,11 +399,13 @@ pub fn build_ne2_image(cfg: &Config, disc: &Discovery, output: &Path, label: &st
     // Asignar extents de datos (después de todos los nodos de directorio) y
     // rellenarlos en las entradas.
     for dirpath in dir_paths.iter() {
-        let files: Vec<(String, usize)> = dir_tree
+        let mut files: Vec<(String, usize)> = dir_tree
             .get(*dirpath)
             .map(|es| es.iter().filter(|e| !e.is_dir && e.content.len() > INLINE_MAX)
                 .map(|e| (e.name.clone(), e.content.len())).collect())
             .unwrap_or_default();
+        // Stable extent order within a directory (independent of collect_files).
+        files.sort_by(|a, b| a.0.cmp(&b.0));
         for (fname, len) in files {
             let block_count = len.div_ceil(BLOCK_SIZE);
             let extent_lba = next_lba;
