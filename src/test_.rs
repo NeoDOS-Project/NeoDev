@@ -139,6 +139,9 @@ fn wait_for_test_completion(instance: &mut Box<dyn vmm::VmInstance>, timeout_sec
         }
         append_serial(&mut pending, &mut output_lines, &mut last_serial_len);
         let full_text = output_lines.join("\n");
+        if contains_any(&full_text, PANIC_MARKERS) {
+            break;
+        }
         if full_text.contains("ALL_TESTS_COMPLETE") {
             // Kernel tests are done; wait for the userland suites (cmdtest and
             // shtest). Their localized completion markers and the shell prompt
@@ -154,6 +157,9 @@ fn wait_for_test_completion(instance: &mut Box<dyn vmm::VmInstance>, timeout_sec
                 }
                 std::thread::sleep(Duration::from_millis(300));
                 append_serial(&mut pending, &mut output_lines, &mut last_serial_len);
+                if contains_any(&output_lines.join("\n"), PANIC_MARKERS) {
+                    break;
+                }
             }
             break;
         }
@@ -162,6 +168,16 @@ fn wait_for_test_completion(instance: &mut Box<dyn vmm::VmInstance>, timeout_sec
     flush_pending(&mut pending, &mut output_lines);
     analyze_results(&output_lines)
 }
+
+/// A panic means the run is over: stop the VM instead of waiting for the
+/// timeout. The analysis still reports the panic lines.
+const PANIC_MARKERS: &[&str] = &[
+    "KERNEL PANIC",
+    "DOUBLE FAULT",
+    "GPF:",
+    "panic!",
+    "BUGCHECK",
+];
 
 const CMD_PASS_MARKERS: &[&str] = &[
     "ALL_COMMAND_TESTS_PASSED",
