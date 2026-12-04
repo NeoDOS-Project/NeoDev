@@ -463,7 +463,12 @@ fn cmd_build(
 
     if kernel { kernel_ok = build::build_kernel(cfg, disc).unwrap_or(false); }
     if bootloader { bl_ok = build::build_bootloader(cfg, disc).unwrap_or(false); }
-    if userbin { let _ = build::build_user_bins(disc)?; }
+    if userbin {
+        // `embed_catalogs!` includes the generated .nlt at compile time, so
+        // refresh them before building the NXEs.
+        let _ = build::compile_nlt_files(cfg);
+        let _ = build::build_user_bins(disc)?;
+    }
     if nxl { let _ = build::build_nxl_libs(disc)?; }
     if nem { let _ = build::build_nem_drivers(disc)?; }
 

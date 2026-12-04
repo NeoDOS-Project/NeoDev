@@ -9,6 +9,9 @@ pub struct Config {
     pub esp_size_mb: u64,
     pub neodos_size_mb: u64,
     pub gpt_padding_mb: u64,
+    /// Pack the base `data/locale` catalogs into the image. Disable when the
+    /// user binaries embed their catalogs with `libneodos::embed_catalogs!`.
+    pub pack_locale_catalogs: bool,
     pub ovmf_code: PathBuf,
     pub ovmf_vars_template: PathBuf,
     pub vm_backend: String,
@@ -86,6 +89,7 @@ impl Config {
             esp_size_mb: 100,
             neodos_size_mb: 100,
             gpt_padding_mb: 12,
+            pack_locale_catalogs: true,
             ovmf_code: PathBuf::from("/usr/share/OVMF/OVMF_CODE.fd"),
             ovmf_vars_template: PathBuf::from("/usr/share/OVMF/OVMF_VARS.fd"),
             vm_backend: "qemu".into(),
@@ -111,6 +115,7 @@ impl Config {
             if let Some(v) = p.esp_size_mb { self.esp_size_mb = v; }
             if let Some(v) = p.neodos_size_mb { self.neodos_size_mb = v; }
             if let Some(v) = p.gpt_padding_mb { self.gpt_padding_mb = v; }
+            if let Some(v) = p.pack_locale_catalogs { self.pack_locale_catalogs = v; }
             if let Some(v) = p.kernel_target { self.kernel_target = v; }
             if let Some(v) = p.bootloader_target { self.bootloader_target = v; }
             if let Some(v) = p.debug { self.debug = v; }
@@ -158,6 +163,7 @@ struct ProjectConfig {
     esp_size_mb: Option<u64>,
     neodos_size_mb: Option<u64>,
     gpt_padding_mb: Option<u64>,
+    pack_locale_catalogs: Option<bool>,
     kernel_target: Option<String>,
     bootloader_target: Option<String>,
     debug: Option<bool>,

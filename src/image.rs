@@ -753,7 +753,7 @@ fn collect_files(cfg: &Config, _disc: &Discovery) -> Result<Vec<FileEntry>> {
     }
 
     let locale_dir = root.join("data/locale");
-    if locale_dir.exists() {
+    if cfg.pack_locale_catalogs && locale_dir.exists() {
         if let Ok(lang_entries) = std::fs::read_dir(&locale_dir) {
             for lang_entry in lang_entries.flatten() {
                 let lang_path = lang_entry.path();
