@@ -676,7 +676,7 @@ fn collect_files(cfg: &Config, _disc: &Discovery) -> Result<Vec<FileEntry>> {
         "coretype", "corecls", "corecopy", "coredel",
         "coreren", "coremd", "corerd", "drives", "ps", "coredir",
         "poweroff", "colors", "neokey",
-        "nxres", "nxlocale", "nxverify", "ping", "hostname", "neologon",
+        "nxres", "nxlocale", "nxverify", "neoget", "ping", "hostname", "neologon",
         "who", "logoff",
     ];
     let tools_nxe = &[
@@ -749,6 +749,25 @@ fn collect_files(cfg: &Config, _disc: &Discovery) -> Result<Vec<FileEntry>> {
         if p.exists() {
             let content = std::fs::read(&p).unwrap_or_default();
             files.push(FileEntry { name: format!("/NeoDOS/System/Keyboard/{}.kbd", layout_name), content, mode: MODE_FILE | PERM_R, is_dir: false });
+        }
+    }
+
+    // Offline NXP packages shipped with the image (pilot: app/locale packs).
+    let packages_dir = root.join("data/packages");
+    if packages_dir.exists() {
+        if let Ok(entries) = std::fs::read_dir(&packages_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("nxp") { continue; }
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue; };
+                let Ok(content) = std::fs::read(&p) else { continue; };
+                files.push(FileEntry {
+                    name: format!("/Temp/Packages/{}", name),
+                    content,
+                    mode: MODE_FILE | PERM_R,
+                    is_dir: false,
+                });
+            }
         }
     }
 
