@@ -113,8 +113,30 @@ fn run_single_test(cfg: &Config, opts: &TestOptions) -> Result<TestResult> {
     Ok(result)
 }
 
+/// Abort a boot that stops producing serial output (hung scheduler/probe).
+fn stall_timeout() -> Duration {
+    let secs = std::env::var("NEODEV_STALL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(120);
+    Duration::from_secs(secs.max(30))
+}
+
+/// Lines that indicate real boot progress; the netpump heartbeat repeats
+/// forever and must not defeat stall detection.
+fn meaningful_lines(lines: &[String]) -> usize {
+    lines
+        .iter()
+        .filter(|line| !strip_ansi(line).contains("[NET] netpump"))
+        .count()
+}
+
 fn wait_for_test_completion(instance: &mut Box<dyn vmm::VmInstance>, timeout_secs: u64) -> Result<TestResult> {
+    let stall = stall_timeout();
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut last_progress = Instant::now();
+    let mut last_meaningful = 0usize;
+    let mut stalled = false;
     let mut output_lines: Vec<String> = vec![];
     let mut pending = String::new();
     let mut last_serial_len = 0u64;
@@ -138,6 +160,14 @@ fn wait_for_test_completion(instance: &mut Box<dyn vmm::VmInstance>, timeout_sec
             });
         }
         append_serial(&mut pending, &mut output_lines, &mut last_serial_len);
+        let meaningful = meaningful_lines(&output_lines);
+        if meaningful > last_meaningful {
+            last_meaningful = meaningful;
+            last_progress = Instant::now();
+        } else if last_progress.elapsed() > stall {
+            stalled = true;
+            break;
+        }
         let full_text = output_lines.join("\n");
         if contains_any(&full_text, PANIC_MARKERS) {
             break;
@@ -157,6 +187,14 @@ fn wait_for_test_completion(instance: &mut Box<dyn vmm::VmInstance>, timeout_sec
                 }
                 std::thread::sleep(Duration::from_millis(300));
                 append_serial(&mut pending, &mut output_lines, &mut last_serial_len);
+                let meaningful = meaningful_lines(&output_lines);
+                if meaningful > last_meaningful {
+                    last_meaningful = meaningful;
+                    last_progress = Instant::now();
+                } else if last_progress.elapsed() > stall {
+                    stalled = true;
+                    break;
+                }
                 if contains_any(&output_lines.join("\n"), PANIC_MARKERS) {
                     break;
                 }
@@ -166,7 +204,14 @@ fn wait_for_test_completion(instance: &mut Box<dyn vmm::VmInstance>, timeout_sec
         std::thread::sleep(Duration::from_millis(300));
     }
     flush_pending(&mut pending, &mut output_lines);
-    analyze_results(&output_lines)
+    let mut result = analyze_results(&output_lines)?;
+    if stalled {
+        result.panics.push(format!(
+            "STALL: no serial progress for {}s (hung after the last line)",
+            stall.as_secs()
+        ));
+    }
+    Ok(result)
 }
 
 /// A panic means the run is over: stop the VM instead of waiting for the
