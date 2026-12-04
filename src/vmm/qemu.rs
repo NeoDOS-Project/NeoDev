@@ -58,6 +58,11 @@ impl HypervisorBackend for QemuBackend {
         println!("  QEMU accelerator: {}", accel);
         cmd.args(["-machine", &format!("q35,accel={}", accel)]);
         cmd.args(["-smp", &vmcfg.cpus.to_string()]);
+        // Expose SMEP/SMAP/NX so the kernel's NEODOS-09 hardening (#639) is
+        // exercised: KVM can pass the host CPU through, TCG needs a model that
+        // advertises the features.
+        let cpu = if accel == "kvm" { "host" } else { "Skylake-Client" };
+        cmd.args(["-cpu", cpu]);
         println!("  QEMU CPUs:    {}", vmcfg.cpus);
         cmd.args(["-monitor", "telnet:127.0.0.1:4444,server,nowait"]);
         cmd.args(["-monitor", "tcp:127.0.0.1:4445,server,nowait"]);
@@ -136,6 +141,9 @@ impl HypervisorBackend for QemuBackend {
         let accel = if cfg.qemu_kvm && Path::new("/dev/kvm").exists() { "kvm" } else { "tcg" };
         cmd.args(["-machine", &format!("q35,accel={}", accel)]);
         cmd.args(["-smp", &vmcfg.cpus.to_string()]);
+        // Same CPU model as the interactive run: SMEP/SMAP must be testable.
+        let cpu = if accel == "kvm" { "host" } else { "Skylake-Client" };
+        cmd.args(["-cpu", cpu]);
         cmd.args(["-monitor", "telnet:127.0.0.1:4446,server,nowait"]);
         cmd.args(["-monitor", "tcp:127.0.0.1:4445,server,nowait"]);
         cmd.args(["-display", "none", "-no-reboot"]);
