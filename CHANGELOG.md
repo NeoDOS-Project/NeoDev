@@ -58,6 +58,17 @@
 
 ### Fixed
 
+- **Headless QEMU tests no longer keep `-d int,cpu_reset` on.** The trace
+  writes one record per hardware interrupt (well over 100 MB per run) and its
+  host I/O perturbs TCG timing, which contributed to the 1-vCPU TCPTEST stalls.
+  `NEODOS_QEMU_TEST_DEBUG=1` restores the trace for debugging; interactive
+  `neodev run` keeps it.
+
+- **Stalled test iterations are retried.** `neodev test --stall-retries <N>`
+  (default 2) reruns an iteration that stops producing serial output, killing
+  the VM and rebuilding the disk first. Retries are printed; a run that still
+  stalls fails, and deterministic command/shell/kernel failures are not retried.
+
 - **Deterministic 1-vCPU QEMU/TCG tests (NeoDOS #917).** `neodev test`
   stalled in TCPTEST/netsrv on 1 vCPU because the `Skylake-Client` TCG model
   skews emulated timing. QEMU now defaults to `qemu64` for single-vCPU TCG

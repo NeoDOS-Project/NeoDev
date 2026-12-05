@@ -87,4 +87,5 @@ filesystem plus the bootloader and kernel would not fit in the configured size.
 | `NEODOS_BACKEND` | VM backend (`qemu` or `virtualbox`) |
 | `NEODOS_KVM` | KVM acceleration (`1` or `true`) |
 | `NEODOS_QEMU_CPU` | QEMU `-cpu` model (overrides the automatic selection) |
+| `NEODOS_QEMU_TEST_DEBUG` | Keep `-d int,cpu_reset` tracing in headless tests (`1`/`true`) |
 | `NEODOS_BRIDGE` | Bridge interface name for QEMU |

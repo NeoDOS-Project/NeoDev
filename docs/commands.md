@@ -76,13 +76,19 @@ useful from a headless host.
 
 ```text
 neodev test [--storage ahci|ata|virtio] [--kvm]
-            [--iterations <N>] [--timeout <sec>]
+            [--iterations <N>] [--timeout <sec>] [--stall-retries <N>]
             [--backend qemu|virtualbox]
 ```
 
+`--stall-retries` (default `2`) reruns an iteration that stalls with no serial
+progress. Stalls are reported, and a run that still stalls after the retries
+fails; deterministic test failures are never retried.
+
 With `--backend qemu`, a 1-vCPU TCG run uses `-cpu qemu64` for deterministic
 timing; multi-vCPU TCG uses `Skylake-Client` and KVM uses `host`. Set
-`NEODOS_QEMU_CPU` to force a model.
+`NEODOS_QEMU_CPU` to force a model. Headless tests do not enable QEMU's
+`-d int,cpu_reset` tracing by default (it writes hundreds of MB per run and
+perturbs TCG timing); set `NEODOS_QEMU_TEST_DEBUG=1` to keep it.
 
 ## DHCP Test
 

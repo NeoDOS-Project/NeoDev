@@ -171,8 +171,13 @@ impl HypervisorBackend for QemuBackend {
 
         cmd.args(["-netdev", "user,id=net0,net=10.0.1.0/24,dhcpstart=10.0.1.80,host=10.0.1.1", "-device", "e1000,netdev=net0",
                   "-m", &format!("{}M", vmcfg.memory_mb)]);
-        // ── DIAGNOSTIC: capture CPU exceptions and reset events ──
-        cmd.args(["-d", "int,cpu_reset"]);
+        // Exception/reset tracing is opt-in for headless tests: `-d int` writes
+        // one record per hardware interrupt (hundreds of MB per run) and its
+        // host I/O perturbs TCG timing on 1 vCPU (#917). Interactive runs keep
+        // it for diagnostics.
+        if qemu_test_debug_enabled() {
+            cmd.args(["-d", "int,cpu_reset"]);
+        }
         cmd.args(["-no-reboot"]);
         if let Some(ref serial_file) = vmcfg.serial_file { cmd.args(["-serial", &format!("file:{}", serial_file.display())]); }
 
@@ -240,9 +245,22 @@ pub(crate) fn select_cpu_model(
     }
 }
 
+/// Parse a boolean-ish environment flag (`1`/`true`, case-insensitive).
+fn env_flag(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim),
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true")
+    )
+}
+
+/// Whether headless test runs should keep QEMU's `-d int,cpu_reset` tracing.
+fn qemu_test_debug_enabled() -> bool {
+    env_flag(std::env::var("NEODOS_QEMU_TEST_DEBUG").ok().as_deref())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::select_cpu_model;
+    use super::{env_flag, select_cpu_model};
 
     #[test]
     fn single_vcpu_tcg_uses_qemu64() {
@@ -266,5 +284,16 @@ mod tests {
         assert_eq!(select_cpu_model(1, true, Some("Skylake-Client")), "Skylake-Client");
         assert_eq!(select_cpu_model(4, true, Some("qemu64")), "qemu64");
         assert_eq!(select_cpu_model(1, false, Some("EPYC")), "EPYC");
+    }
+
+    #[test]
+    fn test_debug_env_flag_is_opt_in() {
+        assert!(!env_flag(None));
+        assert!(!env_flag(Some("")));
+        assert!(!env_flag(Some("0")));
+        assert!(!env_flag(Some("false")));
+        assert!(env_flag(Some("1")));
+        assert!(env_flag(Some("TRUE")));
+        assert!(env_flag(Some(" true ")));
     }
 }
