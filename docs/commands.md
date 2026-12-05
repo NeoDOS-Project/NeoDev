@@ -80,6 +80,10 @@ neodev test [--storage ahci|ata|virtio] [--kvm]
             [--backend qemu|virtualbox]
 ```
 
+With `--backend qemu`, a 1-vCPU TCG run uses `-cpu qemu64` for deterministic
+timing; multi-vCPU TCG uses `Skylake-Client` and KVM uses `host`. Set
+`NEODOS_QEMU_CPU` to force a model.
+
 ## DHCP Test
 
 ```text

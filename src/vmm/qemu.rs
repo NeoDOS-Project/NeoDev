@@ -60,12 +60,15 @@ impl HypervisorBackend for QemuBackend {
         cmd.args(["-smp", &vmcfg.cpus.to_string()]);
         // Expose SMEP/SMAP/NX so the kernel's NEODOS-09 hardening (#639) is
         // exercised: KVM can pass the host CPU through, TCG needs a model that
-        // advertises the features.
-        let cpu = std::env::var("NEODOS_QEMU_CPU").unwrap_or_else(|_| {
-            if accel == "kvm" { "host".to_string() } else { "Skylake-Client".to_string() }
-        });
-        cmd.args(["-cpu", &cpu]);
+        // advertises the features. Single-vCPU TCG falls back to qemu64 for
+        // timing determinism (NeoDOS #917).
+        let cpu_env = std::env::var("NEODOS_QEMU_CPU")
+            .ok()
+            .filter(|value| !value.is_empty());
+        let cpu = select_cpu_model(vmcfg.cpus, accel == "tcg", cpu_env.as_deref());
+        cmd.args(["-cpu", cpu]);
         println!("  QEMU CPUs:    {}", vmcfg.cpus);
+        println!("  QEMU CPU:     {}", cpu);
         cmd.args(["-monitor", "telnet:127.0.0.1:4444,server,nowait"]);
         cmd.args(["-monitor", "tcp:127.0.0.1:4445,server,nowait"]);
         println!("  QEMU Monitor: localhost:4444");
@@ -144,10 +147,12 @@ impl HypervisorBackend for QemuBackend {
         cmd.args(["-machine", &format!("q35,accel={}", accel)]);
         cmd.args(["-smp", &vmcfg.cpus.to_string()]);
         // Same CPU model as the interactive run: SMEP/SMAP must be testable.
-        let cpu = std::env::var("NEODOS_QEMU_CPU").unwrap_or_else(|_| {
-            if accel == "kvm" { "host".to_string() } else { "Skylake-Client".to_string() }
-        });
-        cmd.args(["-cpu", &cpu]);
+        let cpu_env = std::env::var("NEODOS_QEMU_CPU")
+            .ok()
+            .filter(|value| !value.is_empty());
+        let cpu = select_cpu_model(vmcfg.cpus, accel == "tcg", cpu_env.as_deref());
+        cmd.args(["-cpu", cpu]);
+        println!("  QEMU CPU:     {}", cpu);
         cmd.args(["-monitor", "telnet:127.0.0.1:4446,server,nowait"]);
         cmd.args(["-monitor", "tcp:127.0.0.1:4445,server,nowait"]);
         cmd.args(["-display", "none", "-no-reboot"]);
@@ -207,4 +212,59 @@ fn which(cmd: &str) -> Option<std::path::PathBuf> {
         for dir in std::env::split_paths(&paths) { let full = dir.join(cmd); if full.is_file() { return Some(full); } }
         None
     })
+}
+
+/// Pick the QEMU `-cpu` model.
+///
+/// An explicit user choice (`NEODOS_QEMU_CPU`) always wins. Otherwise KVM
+/// passes the host CPU through, while TCG uses a model that advertises
+/// SMEP/SMAP/NX. Single-vCPU TCG runs deliberately use `qemu64`: with
+/// `Skylake-Client` the emulated timing stalls 1-vCPU userland tests (NeoDOS
+/// #917), and `qemu64` avoids that model-specific skew. Multi-vCPU TCG keeps
+/// the Skylake model so the hardening features stay exercised.
+pub(crate) fn select_cpu_model(
+    cpus: u32,
+    accel_is_tcg: bool,
+    explicit: Option<&str>,
+) -> &str {
+    if let Some(cpu) = explicit {
+        return cpu;
+    }
+    if !accel_is_tcg {
+        return "host";
+    }
+    if cpus <= 1 {
+        "qemu64"
+    } else {
+        "Skylake-Client"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_cpu_model;
+
+    #[test]
+    fn single_vcpu_tcg_uses_qemu64() {
+        assert_eq!(select_cpu_model(1, true, None), "qemu64");
+    }
+
+    #[test]
+    fn multi_vcpu_tcg_keeps_skylake() {
+        assert_eq!(select_cpu_model(2, true, None), "Skylake-Client");
+        assert_eq!(select_cpu_model(4, true, None), "Skylake-Client");
+    }
+
+    #[test]
+    fn kvm_uses_host_cpu() {
+        assert_eq!(select_cpu_model(1, false, None), "host");
+        assert_eq!(select_cpu_model(4, false, None), "host");
+    }
+
+    #[test]
+    fn explicit_override_wins() {
+        assert_eq!(select_cpu_model(1, true, Some("Skylake-Client")), "Skylake-Client");
+        assert_eq!(select_cpu_model(4, true, Some("qemu64")), "qemu64");
+        assert_eq!(select_cpu_model(1, false, Some("EPYC")), "EPYC");
+    }
 }

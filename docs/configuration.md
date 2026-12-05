@@ -49,6 +49,16 @@ vrde_certificate = "/etc/vrde/server.crt"   # optional: RDP TLS certificate (PEM
 vrde_private_key = "/etc/vrde/server.key"   # optional: RDP TLS private key (PEM)
 ```
 
+### QEMU CPU model
+
+With QEMU the CPU model is chosen automatically: KVM uses `-cpu host`, and
+TCG uses `Skylake-Client` so the kernel's SMEP/SMAP hardening stays exercised.
+The exception is a single-vCPU TCG run, which uses `qemu64` because
+`Skylake-Client` makes 1-vCPU userland tests stall under emulation (NeoDOS
+#917). Multi-vCPU TCG and KVM runs keep their models. Set
+`NEODOS_QEMU_CPU=<model>` to override the selection explicitly; the override
+wins for every backend, CPU count and accelerator.
+
 `vrde_certificate` and `vrde_private_key` must be set together; both are applied
 as VirtualBox `Security/ServerCertificate` and `Security/ServerPrivateKey` VRDE
 properties. Without them VRDE has no TLS certificate and modern RDP clients
@@ -76,4 +86,5 @@ filesystem plus the bootloader and kernel would not fit in the configured size.
 | `NEODOS_PATH` | NeoDOS project root path |
 | `NEODOS_BACKEND` | VM backend (`qemu` or `virtualbox`) |
 | `NEODOS_KVM` | KVM acceleration (`1` or `true`) |
+| `NEODOS_QEMU_CPU` | QEMU `-cpu` model (overrides the automatic selection) |
 | `NEODOS_BRIDGE` | Bridge interface name for QEMU |

@@ -79,6 +79,10 @@ vrde_private_key = "/etc/vrde/server.key"
 `vrde_certificate` and `vrde_private_key` (PEM) are optional, but must be set
 together; they enable TLS for the RDP endpoint.
 
+QEMU selects its CPU model automatically: KVM uses `host`, multi-vCPU TCG uses
+`Skylake-Client`, and single-vCPU TCG uses `qemu64` for deterministic emulation
+(NeoDOS #917). Override it with `NEODOS_QEMU_CPU=<model>`.
+
 With VRDE enabled, `neodev rdp` connects from the machine that owns the display
 (the laptop/workstation). It prefers `sdl-freerdp`, then the Remmina Flatpak,
 then `xfreerdp`:

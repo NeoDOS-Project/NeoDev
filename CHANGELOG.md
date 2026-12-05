@@ -58,6 +58,12 @@
 
 ### Fixed
 
+- **Deterministic 1-vCPU QEMU/TCG tests (NeoDOS #917).** `neodev test`
+  stalled in TCPTEST/netsrv on 1 vCPU because the `Skylake-Client` TCG model
+  skews emulated timing. QEMU now defaults to `qemu64` for single-vCPU TCG
+  runs; multi-vCPU TCG keeps `Skylake-Client` (SMEP/SMAP) and KVM keeps
+  `-cpu host`. `NEODOS_QEMU_CPU` still overrides the selection.
+
 - **Serial result parsing keeps lines and locales intact.** The test runner
   now buffers partial lines, advances by raw bytes, understands the cmdtest/
   shtest markers in en-US, es-ES and ca-ES, keeps results captured before an
