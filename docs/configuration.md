@@ -52,12 +52,9 @@ vrde_private_key = "/etc/vrde/server.key"   # optional: RDP TLS private key (PEM
 ### QEMU CPU model
 
 With QEMU the CPU model is chosen automatically: KVM uses `-cpu host`, and
-TCG uses `Skylake-Client` so the kernel's SMEP/SMAP hardening stays exercised.
-The exception is a single-vCPU TCG run, which uses `qemu64` because
-`Skylake-Client` makes 1-vCPU userland tests stall under emulation (NeoDOS
-#917). Multi-vCPU TCG and KVM runs keep their models. Set
-`NEODOS_QEMU_CPU=<model>` to override the selection explicitly; the override
-wins for every backend, CPU count and accelerator.
+TCG uses `Skylake-Client` at every CPU count so the kernel's SMEP/SMAP
+hardening stays exercised. `NEODOS_QEMU_CPU` overrides the choice for every
+backend, CPU count and accelerator.
 
 `vrde_certificate` and `vrde_private_key` must be set together; both are applied
 as VirtualBox `Security/ServerCertificate` and `Security/ServerPrivateKey` VRDE

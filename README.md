@@ -80,7 +80,7 @@ vrde_private_key = "/etc/vrde/server.key"
 together; they enable TLS for the RDP endpoint.
 
 QEMU selects its CPU model automatically: KVM uses `host`, multi-vCPU TCG uses
-`Skylake-Client`, and single-vCPU TCG uses `qemu64` for deterministic emulation
+`Skylake-Client` at every CPU count; `NEODOS_QEMU_CPU` overrides it
 (NeoDOS #917). Override it with `NEODOS_QEMU_CPU=<model>`. Headless tests omit
 QEMU's `-d int,cpu_reset` tracing unless `NEODOS_QEMU_TEST_DEBUG=1` is set.
 

@@ -172,8 +172,9 @@ enum Commands {
         /// Test timeout in seconds
         #[arg(long, default_value_t = 180)]
         timeout: u64,
-        /// Retry a stalled iteration (no serial progress) up to N times
-        #[arg(long, default_value_t = 2)]
+        /// Retry a stalled iteration (no serial progress) up to N times.
+        /// Default 0: a stall fails the run instead of masking a real hang.
+        #[arg(long, default_value_t = 0)]
         stall_retries: u32,
         /// Reuse the current disk_image.img instead of rebuilding it before
         /// every iteration (tests leave the volume mutated)

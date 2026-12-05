@@ -64,16 +64,19 @@
   `NEODOS_QEMU_TEST_DEBUG=1` restores the trace for debugging; interactive
   `neodev run` keeps it.
 
-- **Stalled test iterations are retried.** `neodev test --stall-retries <N>`
-  (default 2) reruns an iteration that stops producing serial output, killing
-  the VM and rebuilding the disk first. Retries are printed; a run that still
-  stalls fails, and deterministic command/shell/kernel failures are not retried.
+- **Stalled test iterations are not retried by default.** `neodev test
+  --stall-retries <N>` (default 0) can rerun an iteration that stops producing
+  serial output, killing the VM and rebuilding the disk first. With the default
+  a stall fails the run, so a real deadlock is not hidden; deterministic
+  command/shell/kernel failures are never retried.
 
-- **Deterministic 1-vCPU QEMU/TCG tests (NeoDOS #917).** `neodev test`
-  stalled in TCPTEST/netsrv on 1 vCPU because the `Skylake-Client` TCG model
-  skews emulated timing. QEMU now defaults to `qemu64` for single-vCPU TCG
-  runs; multi-vCPU TCG keeps `Skylake-Client` (SMEP/SMAP) and KVM keeps
-  `-cpu host`. `NEODOS_QEMU_CPU` still overrides the selection.
+- **1-vCPU QEMU/TCG determinism (NeoDOS #917).** The stall was a kernel
+  network-lock deadlock (`TCP`/`SOCKET_MANAGER` held with IF=0 while the timer
+  descheduled the holder), fixed in NeoDOS `6237f17`. TCG therefore keeps
+  `Skylake-Client` at every CPU count so SMEP/SMAP/NX stay exercised; KVM keeps
+  `-cpu host` and `NEODOS_QEMU_CPU` still overrides the selection. A `qemu64`
+  fallback was tried and discarded because it did not fix the deadlock and
+  stopped testing the hardening features.
 
 - **Serial result parsing keeps lines and locales intact.** The test runner
   now buffers partial lines, advances by raw bytes, understands the cmdtest/
