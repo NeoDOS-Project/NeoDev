@@ -172,6 +172,9 @@ enum Commands {
         /// Test timeout in seconds
         #[arg(long, default_value_t = 180)]
         timeout: u64,
+        /// Retry a stalled iteration (no serial progress) up to N times
+        #[arg(long, default_value_t = 2)]
+        stall_retries: u32,
         /// Reuse the current disk_image.img instead of rebuilding it before
         /// every iteration (tests leave the volume mutated)
         #[arg(long)]
@@ -376,8 +379,8 @@ fn main() -> Result<()> {
         Commands::Run { storage, net, kvm, gdb, bdm, headless, serial, backend } =>
             cmd_run(&cfg, storage, net.as_deref(), *kvm, *gdb, *bdm, *headless, serial.as_deref(), backend.as_deref()),
         Commands::Rdp { .. } => unreachable!("RDP is dispatched before project discovery"),
-        Commands::Test { storage, kvm, iterations, timeout, keep_disk, backend } =>
-            cmd_test(&cfg, &disc, storage, *kvm, *iterations, *timeout, *keep_disk, backend.as_deref()),
+        Commands::Test { storage, kvm, iterations, timeout, stall_retries, keep_disk, backend } =>
+            cmd_test(&cfg, &disc, storage, *kvm, *iterations, *timeout, *stall_retries, *keep_disk, backend.as_deref()),
         Commands::Dhcp { backend, timeout } =>
             cmd_dhcp(&cfg, &disc, backend.as_deref(), *timeout),
         Commands::Clean { all, kernel, bootloader, userbin, nxl, nem, images } =>
@@ -616,7 +619,7 @@ fn effective_headless(cli: Option<bool>, cfg: &config::Config, backend: &str) ->
 fn cmd_test(
     cfg: &config::Config,
     disc: &discovery::Discovery,
-    storage_str: &str, kvm: bool, iterations: u32, timeout: u64, keep_disk: bool,
+    storage_str: &str, kvm: bool, iterations: u32, timeout: u64, stall_retries: u32, keep_disk: bool,
     backend: Option<&str>,
 ) -> Result<()> {
     use vmm::StorageMode;
@@ -636,6 +639,7 @@ fn cmd_test(
     let opts = test_::TestOptions {
         storage, iterations, timeout,
         backend: actual_backend.to_string(),
+        stall_retries,
         fresh_disk: !keep_disk,
     };
 

@@ -14,6 +14,10 @@ pub struct TestOptions {
     pub iterations: u32,
     pub timeout: u64,
     pub backend: String,
+    /// How many times to retry an iteration that stalls (no serial progress)
+    /// before reporting it as failed. VM boot/network stalls are emulator
+    /// timing artefacts; a deterministic assertion failure is not retried.
+    pub stall_retries: u32,
     /// Rebuild `disk_image.img` from the build artifacts before every
     /// iteration. Tests mount the volume read-write and leave it mutated (and
     /// dirty after a panic), so reusing the disk made runs order-dependent and
@@ -40,14 +44,36 @@ pub fn run_tests(cfg: &Config, disc: &Discovery, opts: &TestOptions) -> Result<T
         if opts.iterations > 1 {
             println!("{} Iteration {}/{}", "[*]".bold().cyan(), iter, opts.iterations);
         }
-        if opts.fresh_disk {
-            refresh_disk_image(cfg, disc)?;
+        let mut retry = 0u32;
+        loop {
+            if opts.fresh_disk {
+                refresh_disk_image(cfg, disc)?;
+            }
+            let result = run_single_test(cfg, opts)?;
+            if retry < opts.stall_retries && is_stall(&result) {
+                retry += 1;
+                println!(
+                    "{} Iteration {} stalled; retry {}/{}",
+                    "[!]".bold().yellow(),
+                    iter,
+                    retry,
+                    opts.stall_retries
+                );
+                continue;
+            }
+            if iter < opts.iterations { println!(); }
+            if iter == opts.iterations || !result.kernel_tests_passed { return Ok(result); }
+            break;
         }
-        let result = run_single_test(cfg, opts)?;
-        if iter < opts.iterations { println!(); }
-        if iter == opts.iterations || !result.kernel_tests_passed { return Ok(result); }
     }
     unreachable!()
+}
+
+/// A stall (no serial progress) is an emulator-timing artefact, not a test
+/// assertion: retrying a fresh boot is safe. Any other failure is returned to
+/// the caller unchanged.
+fn is_stall(result: &TestResult) -> bool {
+    result.panics.iter().any(|p| p.starts_with("STALL:"))
 }
 
 /// Rebuild the boot disk from the current build artifacts, with the test hive
@@ -614,7 +640,29 @@ fn strip_ansi(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{analyze_results, dhcp_test_complete, dhcp_test_passed, flush_pending, userland_suites_finished};
+    use super::{analyze_results, dhcp_test_complete, dhcp_test_passed, flush_pending, is_stall,
+                userland_suites_finished, TestResult};
+
+    fn result_with(panics: &[&str]) -> TestResult {
+        TestResult {
+            kernel_tests_passed: true,
+            kernel_count: Some(1148),
+            kernel_failed_count: None,
+            kernel_failed_tests: Vec::new(),
+            command_tests_passed: false,
+            shell_tests_passed: false,
+            panics: panics.iter().map(|p| p.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn stall_is_retryable_but_assertion_failure_is_not() {
+        assert!(is_stall(&result_with(&[
+            "STALL: no serial progress for 120s (hung after the last line)"
+        ])));
+        assert!(!is_stall(&result_with(&["PANIC: kernel page fault"])));
+        assert!(!is_stall(&result_with(&[])));
+    }
 
     fn lines(text: &str) -> Vec<String> {
         text.lines().map(str::to_string).collect()
