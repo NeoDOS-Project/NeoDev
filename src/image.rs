@@ -91,9 +91,28 @@ fn default_perms(name: &str) -> u16 {
     PERM_R | PERM_W
 }
 
-fn make_direntry(name: &str, mode: u16, size: u64, extent_lba: u64, extent_count: u32, inline_data: &[u8]) -> Vec<u8> {
+fn make_direntry(
+    name: &str,
+    mode: u16,
+    size: u64,
+    extent_lba: u64,
+    extent_count: u32,
+    inline_data: &[u8],
+    checksum: u32,
+) -> Result<Vec<u8>> {
+    // `DirEntryV2` stores the name inline in a fixed 128-byte record and the
+    // B-tree key is the full name. Truncating here produced entries whose key
+    // and stored name disagreed (NeoDOS #759), so reject the build instead.
+    if name.len() > NAME_MAX {
+        anyhow::bail!(
+            "NE2 entry name is {} bytes, maximum is {} (names are never truncated): {:?}",
+            name.len(),
+            NAME_MAX,
+            name
+        );
+    }
     let mut buf = vec![0u8; DIRENTRY_SIZE];
-    let nl = name.len().min(NAME_MAX);
+    let nl = name.len();
     buf[0] = nl as u8;
     buf[1..=nl].copy_from_slice(&name.as_bytes()[..nl]);
     let off_inline = 1 + NAME_MAX;
@@ -104,11 +123,11 @@ fn make_direntry(name: &str, mode: u16, size: u64, extent_lba: u64, extent_count
     put_u64_le(&mut buf, off, size); off += 8;
     put_u64_le(&mut buf, off, 0); off += 8;
     put_u64_le(&mut buf, off, 0); off += 8;
-    put_u32_le(&mut buf, off, 0); off += 4;
+    put_u32_le(&mut buf, off, checksum); off += 4;
     put_u32_le(&mut buf, off, il as u32); off += 4;
     put_u64_le(&mut buf, off, extent_lba); off += 8;
     put_u32_le(&mut buf, off, extent_count);
-    buf
+    Ok(buf)
 }
 
 /// Serialize a NE2 directory leaf.
@@ -338,13 +357,16 @@ pub fn build_ne2_image(cfg: &Config, disc: &Discovery, output: &Path, label: &st
         let mut node_entries: DirEntries = vec![];
         if let Some(entries) = dir_tree.get(*dirpath) {
             for entry in entries {
-                if entry.is_dir || entry.content.len() > INLINE_MAX {
+                let checksum = crc32(&entry.content);
+                let value = if entry.is_dir || entry.content.len() > INLINE_MAX {
                     // extent_lba/count se rellenan más tarde (raíz de subdir /
                     // extent de datos).
-                    node_entries.push((entry.name.as_bytes().to_vec(), make_direntry(&entry.name, entry.mode, entry.content.len() as u64, 0, 0, &[])));
+                    make_direntry(&entry.name, entry.mode, entry.content.len() as u64, 0, 0, &[], checksum)
                 } else {
-                    node_entries.push((entry.name.as_bytes().to_vec(), make_direntry(&entry.name, entry.mode, entry.content.len() as u64, 0, 0, &entry.content)));
+                    make_direntry(&entry.name, entry.mode, entry.content.len() as u64, 0, 0, &entry.content, checksum)
                 }
+                .with_context(|| format!("NE2 directory '{}'", dirpath))?;
+                node_entries.push((entry.name.as_bytes().to_vec(), value));
             }
         }
         node_entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1218,6 +1240,34 @@ mod tests {
         let parsed = parse_leaf_keys(&leaf);
         assert_eq!(declared, parsed.len());
         assert_eq!(declared, entries.len());
+    }
+
+    #[test]
+    fn direntry_name_max_roundtrip() {
+        let name = "n".repeat(NAME_MAX);
+        let d = make_direntry(&name, MODE_FILE, 0, 0, 0, &[], 0).unwrap();
+        assert_eq!(d[0] as usize, NAME_MAX);
+        assert_eq!(&d[1..=NAME_MAX], name.as_bytes());
+    }
+
+    #[test]
+    fn direntry_rejects_name_over_max() {
+        // NeoDOS #759: the B-tree key was the full name while the stored name
+        // was truncated to 48 bytes. The builder must fail, never truncate.
+        let name = "n".repeat(NAME_MAX + 1);
+        let err = make_direntry(&name, MODE_FILE, 0, 0, 0, &[], 0).unwrap_err();
+        let msg = format!("{}", err);
+        assert!(msg.contains("maximum is 48"), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn direntry_stores_content_checksum() {
+        let content = b"hello, checksum";
+        let checksum = crc32(content);
+        let d = make_direntry("A.TXT", MODE_FILE, content.len() as u64, 0, 0, content, checksum).unwrap();
+        let stored = u32::from_le_bytes([d[91], d[92], d[93], d[94]]);
+        assert_eq!(stored, checksum);
+        assert_eq!(stored, crc32(content));
     }
 
     #[test]

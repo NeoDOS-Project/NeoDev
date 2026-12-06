@@ -1,6 +1,80 @@
 # Changelog
 
-## Unreleased
+## v0.6.4 (2026-12-06)
+
+### Fixed
+
+- **NE2 image builder rejects names over 48 bytes (NeoDOS #759).** The fixed
+  128-byte `DirEntryV2` stores at most `NAME_MAX` name bytes, but the builder
+  truncated the stored name while the B-tree key kept the full path component,
+  producing entries that `lookup`/`remove` could not resolve. `make_direntry`
+  now fails the build with the offending name instead of truncating, and image
+  entries carry the CRC32 of their content so `checksum` matches kernel writes.
+
+## v0.6.3 (2026-12-05)
+
+### Fixed
+
+- **Headless QEMU tests no longer keep `-d int,cpu_reset` on.** The trace
+  writes one record per hardware interrupt (well over 100 MB per run) and its
+  host I/O perturbs TCG timing, which contributed to the 1-vCPU TCPTEST stalls.
+  `NEODOS_QEMU_TEST_DEBUG=1` restores the trace for debugging; interactive
+  `neodev run` keeps it.
+
+- **Stalled test iterations are not retried by default.** `neodev test
+  --stall-retries <N>` (default 0) can rerun an iteration that stops producing
+  serial output, killing the VM and rebuilding the disk first. With the default
+  a stall fails the run, so a real deadlock is not hidden; deterministic
+  command/shell/kernel failures are never retried.
+
+## v0.6.2 (2026-12-05)
+
+### Changed
+
+- **1-vCPU QEMU/TCG determinism (NeoDOS #917).** The stall was a kernel
+  network-lock deadlock (`TCP`/`SOCKET_MANAGER` held with IF=0 while the timer
+  descheduled the holder), fixed in NeoDOS `6237f17`. TCG therefore keeps
+  `Skylake-Client` at every CPU count so SMEP/SMAP/NX stay exercised; KVM keeps
+  `-cpu host` and `NEODOS_QEMU_CPU` still overrides the selection. A `qemu64`
+  fallback was tried and discarded because it did not fix the deadlock and
+  stopped testing the hardening features.
+
+## v0.6.1 (2026-12-05)
+
+### Added
+
+- **Image builder: package `powercfg.nxe` (#62).** The power-plan command ships
+  in `C:\NeoDOS\System\Tools`.
+
+## v0.6.0 (2026-12-04)
+
+### Added
+
+- **Image builder: pack NXP packages from `data/packages` (#68).** `*.nxp`
+  files are copied to `C:\Temp\Packages`, and `neoget` ships in the userland
+  binaries.
+
+- **`NEODOS_QEMU_CPU` overrides the emulated CPU model (#70).** It selects
+  `-cpu host` under KVM and `Skylake-Client` under TCG by default, so
+  emulator-specific failures can be isolated without editing the source.
+
+### Fixed
+
+- **QEMU exposes SMEP/SMAP with an explicit CPU model (#69).** The default
+  `qemu64` advertises neither feature, so the kernel's NEODOS-09 hardening was
+  never exercised. KVM now passes the host CPU and TCG uses `Skylake-Client`.
+
+## v0.5.0 (2026-12-04)
+
+### Added
+
+- **Embedded locale catalogs (#67).** `[project] pack_locale_catalogs` (default
+  `true`) lets NXEs that embed their catalogs with `libneodos::embed_catalogs!`
+  skip base catalog packing; installed language packs still go to
+  `Globalization`. NLT sources are compiled before user binaries when
+  `--userbin` is selected, so `include_bytes!` sees fresh catalogs.
+
+## v0.4.0 (2026-12-03)
 
 ### Added
 
@@ -8,19 +82,113 @@
   NXL, but the image now ships it as `i18n.nxl`, matching
   `library_path("i18n")` and the ABI documentation (NeoDOS #882).
 
-- **Deterministic NE2 image layout.** Directory nodes are sorted by depth and
-  path and file extents by name, so the same inputs produce the same LBAs.
-  Hash-map iteration order used to change the layout on every build, which
-  turned layout-dependent filesystem bugs into unreproducible failures.
+- **Generate and pack `SOFTWARE.hiv` and `USER.hiv` (#63/#64).** `gen-hiv`
+  produces both hives next to `SYSTEM.hiv` so the registry and per-SID
+  preferences start with their mounted roots; `clean` removes the generated
+  files.
+
+### Changed
 
 - **Fresh test disk per iteration.** `neodev test` rebuilds the test hive and
   the NE2/ESP/GPT images from the build artifacts (including fresh NEM
   drivers) before each run, so a mutated or panic-dirty `disk_image.img` no
   longer contaminates the next run. `--keep-disk` keeps the old behaviour.
 
-- **Image builder: package `net.nxe`.** The NT-style account command ships in
-  `C:\NeoDOS\System\Tools` so `NET USER` works after logging on as an
+### Fixed
+
+- **Deterministic NE2 image layout.** Directory nodes are sorted by depth and
+  path and file extents by name, so the same inputs produce the same LBAs.
+  Hash-map iteration order used to change the layout on every build, which
+  turned layout-dependent filesystem bugs into unreproducible failures.
+
+- **Serial result parsing keeps lines and locales intact.** The test runner
+  now buffers partial lines, advances by raw bytes, understands the cmdtest/
+  shtest markers in en-US, es-ES and ca-ES, keeps results captured before an
+  early VM exit and only reports `OVERALL: PASSED` when command and shell
+  suites also passed. A failing `ALGUNAS_PRUEBAS_FALLARON` used to be hidden
+  behind the shell prompt.
+
+- **Stop the test as soon as a panic appears (#65).** The runner kept polling
+  until the full timeout after a kernel panic/GPF, wasting minutes and hiding
+  the failure behind a long duration.
+
+- **Abort when serial output stalls (#66).** Meaningful serial lines (excluding
+  the `netpump` heartbeat) are counted and the run aborts after
+  `NEODEV_STALL_SECS` (default 120, minimum 30) without progress.
+
+## v0.3.3 (2026-11-25)
+
+### Added
+
+- **Image builder: package `who.nxe` and `logoff.nxe` (#65).** Both live in
+  `C:\NeoDOS\System` (on the shell PATH) and are kept out of `System/Tools` to
+  avoid the image-layout bug tracked in NeoDOS #792.
+
+- **Image builder: package `net.nxe` (#60).** The NT-style account command
+  ships in `C:\NeoDOS\System\Tools` so `NET USER` works after logging on as an
   administrator (NeoDOS #792 follow-up).
+
+### Changed
+
+- **`check-deps`: track the current kernel module tree (#56–#59).** The moved
+  validation modules are tracked, the sanctioned cross-layer edges (executive,
+  keyboard hardware) are declared, the inline `crate::` dependency paths are
+  detected and the obsolete rules for modules moved under `syscall/` are gone.
+
+## v0.3.2 (2026-11-25)
+
+### Added
+
+- **Image builder: package `neologon.nxe` in the system directory (#40).** It
+  lives in `C:\NeoDOS\System` (on the shell PATH), not in `System/Tools`.
+
+## v0.3.1 (2026-11-24)
+
+### Added
+
+- **Image builder: multi-leaf directory B-trees (#396).** Directories are now
+  emitted as proper B-trees: entries are split into leaf-sized chunks (by
+  serialized bytes) and, when more than one leaf is needed, a single internal
+  node (type 0) points at them. LBAs are assigned in two passes (directory nodes
+  then file data extents) and subdirectory roots / data extents are patched into
+  their `DirEntry` before serialization. This removes the previous
+  `bail!` on directory leaf overflow. Helpers `leaf_chunks_of` /
+  `build_dir_nodes`; unit tests cover single-leaf and multi-leaf.
+
+- **Image builder: emit the NE2 free list (#26).** The image declares
+  `freelist_lba` and writes a type-3 node with the free regions instead of
+  leaving the kernel to guess.
+
+- **Image builder: chained free-list nodes (#28).** The NE2 free-list emitter now
+  writes a *chain* of type-3 nodes (`next_lba`) when the region list needs more
+  than the 340 regions that fit in one node, reserving the extra nodes from the
+  front of the free space, instead of failing. Single-node images are byte-for-
+  byte unchanged (`freelist_lba = 1`, one region). Unit tests cover single-node,
+  chained and no-room cases (`plan_freelist`).
+
+- **Image builder: package `snapshot.nxe` (#569).** The NeoFS v2 snapshot
+  command is installed in `System/Tools`.
+
+- **Image builder: data-driven NXL packaging (#586).** Every `*.nxl` built at
+  the project root is packaged into `/System/Libraries`, keeping the legacy
+  destination names (`fs`/`math`/`console`/`net`) and using the filename
+  otherwise. Adding an NXL no longer requires editing the tool.
+
+- **Image builder: emit the `\NeoDOS` tree (#398).** The image uses the layout
+  documented in the kernel's `docs/architecture/disk-layout.md`, including
+  `/Program Files`, `/ProgramData` and `/Users`.
+
+- **Image builder: CA trust bundle (#47/#50).** The host's PEM store is
+  converted to a versioned `roots.der` (`NDTB` header with cert count) at
+  `/NeoDOS/System/config/roots.der`; `NEODOS_TRUST_BUNDLE` overrides the source.
+
+- **Image builder: package the remaining system tools (#3/#23/#32/#41/#43/#44/#51).**
+  `nslookup`, `netd`, `neocfg`, `netcli`, `netsrv`, `tcptest`, `neocurl`,
+  `httptest` and `certctl` ship in `System/Tools`; `uptime` and `keyread` join
+  the collection.
+
+- **Locale-tagged keyboard layouts (#42).** `keyb.nxe` is gone and the image
+  ships `en-US.kbd` / `es-ES.kbd` under `System/Keyboard`.
 
 - **`neodev rdp` launches a local RDP client against the VM's VRDE endpoint.**
   It reuses `[virtualbox] vrde_address` / `vrde_port`, maps wildcard bind
@@ -37,59 +205,21 @@
   and a complex tuple type in `image.rs` factored into `FreeRegion` /
   `FreelistPlan` aliases.
 
-- **Image builder: package `snapshot.nxe` (#569).** Add `snapshot` to the
-  `System/Tools` list so the NeoFS v2 snapshot command is installed at
-  `C:\System\Tools\snapshot.nxe` (NeoDOS #569).
+- **`--enable-tests` for `image` and `build --image` (#8).** The flag enables
+  the boot-time test suite for a generated image.
 
-- **Image builder: multi-leaf directory B-trees (#396).** Directories are now
-  emitted as proper B-trees: entries are split into leaf-sized chunks (by
-  serialized bytes) and, when more than one leaf is needed, a single internal
-  node (type 0) points at them. LBAs are assigned in two passes (directory nodes
-  then file data extents) and subdirectory roots / data extents are patched into
-  their `DirEntry` before serialization. This removes the previous
-  `bail!` on directory leaf overflow. Helpers `leaf_chunks_of` /
-  `build_dir_nodes`; unit tests cover single-leaf and multi-leaf.
+### Changed
 
-### Added
+- **VirtualBox VRDE/headless configuration (#47 follow-up).** `[virtualbox]`
+  accepts `headless`, `vrde`, `vrde_port`, `vrde_address`, `vrde_certificate`
+  and `vrde_private_key`; TLS material is applied as
+  `Security/ServerCertificate` / `Security/ServerPrivateKey` and an unpaired
+  cert/key is rejected.
 
-- **Image builder: package `neologon.nxe`, `who.nxe`, `logoff.nxe` (#40/#65).**
-  All three live in `C:\NeoDOS\System` (on the shell PATH). Keeping them out
-  of `System/Tools` also avoids the image-layout bug tracked in NeoDOS #792.
-
-### Fixed
-
-- **Headless QEMU tests no longer keep `-d int,cpu_reset` on.** The trace
-  writes one record per hardware interrupt (well over 100 MB per run) and its
-  host I/O perturbs TCG timing, which contributed to the 1-vCPU TCPTEST stalls.
-  `NEODOS_QEMU_TEST_DEBUG=1` restores the trace for debugging; interactive
-  `neodev run` keeps it.
-
-- **Stalled test iterations are not retried by default.** `neodev test
-  --stall-retries <N>` (default 0) can rerun an iteration that stops producing
-  serial output, killing the VM and rebuilding the disk first. With the default
-  a stall fails the run, so a real deadlock is not hidden; deterministic
-  command/shell/kernel failures are never retried.
-
-- **1-vCPU QEMU/TCG determinism (NeoDOS #917).** The stall was a kernel
-  network-lock deadlock (`TCP`/`SOCKET_MANAGER` held with IF=0 while the timer
-  descheduled the holder), fixed in NeoDOS `6237f17`. TCG therefore keeps
-  `Skylake-Client` at every CPU count so SMEP/SMAP/NX stay exercised; KVM keeps
-  `-cpu host` and `NEODOS_QEMU_CPU` still overrides the selection. A `qemu64`
-  fallback was tried and discarded because it did not fix the deadlock and
-  stopped testing the hardening features.
-
-- **Serial result parsing keeps lines and locales intact.** The test runner
-  now buffers partial lines, advances by raw bytes, understands the cmdtest/
-  shtest markers in en-US, es-ES and ca-ES, keeps results captured before an
-  early VM exit and only reports `OVERALL: PASSED` when command and shell
-  suites also passed. A failing `ALGUNAS_PRUEBAS_FALLARON` used to be hidden
-  behind the shell prompt.
-
-- **`shell send` types shifted keys correctly (#52).** QEMU keys joined with
-  `-` are a chord, so batching a whole line left `shift` held after a shifted
-  key and the rest arrived wrong (`dir C:\\Users` typed `dir C:|Users`).
-  `send_keys` now emits one `sendkey` per character through a testable
-  `key_commands` helper.
+- **`neodev check-deps` baseline (#11/#12/#15/#16/#19/#24).** A baseline with
+  fail-on-new violations is checked in, inline `crate::` edges are detected, the
+  HAL boundary and `arch`/`idt` exception are enforced and the subsystem matrix
+  follows the kernel tree.
 
 - **CLI image-size overrides are applied.** `neodev image --esp-size`,
   `--neodos-size` and `--blocks` (and the matching `build --image` flags) were
@@ -102,6 +232,40 @@
   same way as `neodev run`; unknown values are rejected instead of silently
   falling back to `[vm] network`. The VirtualBox network change now checks
   `VBoxManage`'s exit status instead of ignoring failures.
+
+### Fixed
+
+- **`shell send` types shifted keys correctly (#52).** QEMU keys joined with
+  `-` are a chord, so batching a whole line left `shift` held after a shifted
+  key and the rest arrived wrong (`dir C:\\Users` typed `dir C:|Users`).
+  `send_keys` now emits one `sendkey` per character through a testable
+  `key_commands` helper.
+
+- **Image builder: warn on driverless images, support multi-region free list
+  (#25).** `build_ne2_image()` now prints a loud warning when it is about to
+  package an image with zero NEM drivers (`data/nem_bin`/build output empty),
+  which previously produced a "successful" image whose boot-time driver tests
+  (`ob_set_datetime_rtc_write_acks`) failed for non-obvious reasons. The NE2
+  free-list node is now emitted from a computed region list (up to 340 regions
+  per node) and fails fast if more than one node would be required instead of
+  silently truncating.
+
+- **`ntpd.nxe` is now installed into `/System/Tools`.** The NTP/SNTP daemon
+  (`NeoDOS-Project/NeoDOS#26`) is a Ring 3 service at
+  `C:\System\Tools\ntpd.nxe`. It was missing from `collect_files()`, so the
+  `Ntpd` service failed to start with `NotFound`.
+
+- **`netapplier.nxe` is now installed into `/System/Tools`.** The network
+  configuration applier service (`NeoDOS-Project/NeoDOS#365`) is a new Ring 3
+  service at `C:\System\Tools\netapplier.nxe`. `collect_files()` has a hardcoded
+  user-binary list, so without this entry the built binary was silently omitted
+  from the NE2 image and the `NetApplier` service could not start.
+
+- **Rebuild NEM drivers before packaging (#21/#22).** `build --image` rebuilds
+  the drivers instead of packaging a stale `data/nem_bin` copy.
+
+- **VirtualBox VDI freshness uses a stamp (#35).** The decision no longer
+  depends on the VDI mtime, which conversion updates.
 
 - **Actionable bridged-network error.** When `vboxnetflt` is not loaded,
   VirtualBox fails later with `VERR_SUPDRV_COMPONENT_NOT_FOUND`. NeoDev now
@@ -133,32 +297,6 @@
   markers are now recognized for `en-US`, `es-ES` and `ca-ES`. The test also
   restores `data/system.hiv` on every exit path, including image-build and
   VM-start failures, so an aborted run cannot leave the test hive in place.
-
-- **Image builder: chained free-list nodes (#28).** The NE2 free-list emitter now
-  writes a *chain* of type-3 nodes (`next_lba`) when the region list needs more
-  than the 340 regions that fit in one node, reserving the extra nodes from the
-  front of the free space, instead of failing. Single-node images are byte-for-
-  byte unchanged (`freelist_lba = 1`, one region). Unit tests cover single-node,
-  chained and no-room cases (`plan_freelist`).
-
-- **Image builder: warn on driverless images, support multi-region free list
-  (#25).** `build_ne2_image()` now prints a loud warning when it is about to
-  package an image with zero NEM drivers (`data/nem_bin`/build output empty),
-  which previously produced a "successful" image whose boot-time driver tests
-  (`ob_set_datetime_rtc_write_acks`) failed for non-obvious reasons. The NE2
-  free-list node is now emitted from a computed region list (up to 340 regions
-  per node) and fails fast if more than one node would be required instead of
-  silently truncating.
-
-- **`ntpd.nxe` is now installed into `/System/Tools`.** The NTP/SNTP daemon
-  (`NeoDOS-Project/NeoDOS#26`) is a Ring 3 service at
-  `C:\System\Tools\ntpd.nxe`. It was missing from `collect_files()`, so the
-  `Ntpd` service failed to start with `NotFound`.
-- **`netapplier.nxe` is now installed into `/System/Tools`.** The network
-  configuration applier service (`NeoDOS-Project/NeoDOS#365`) is a new Ring 3
-  service at `C:\System\Tools\netapplier.nxe`. `collect_files()` has a hardcoded
-  user-binary list, so without this entry the built binary was silently omitted
-  from the NE2 image and the `NetApplier` service could not start.
 
 ## v0.3.0 (2026-09-27)
 
