@@ -171,7 +171,7 @@ pub fn build_nem_drivers(disc: &Discovery) -> Result<Vec<(String, bool)>> {
 
         let nem_dir = format!("/tmp/nem_drivers_{}", std::process::id());
         let output_dir = match project.name.as_str() {
-            "ps2kbd" | "ps2mouse" | "rtc" | "serial" => format!("{}/BOOT", nem_dir),
+            "ps2mouse" | "rtc" | "serial" => format!("{}/BOOT", nem_dir),
             _ => format!("{}/SYSTEM", nem_dir),
         };
         std::fs::create_dir_all(&output_dir)?;

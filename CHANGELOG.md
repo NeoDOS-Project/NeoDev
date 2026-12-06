@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.7.1 (2026-12-06)
+
+### Changed
+
+- **Drop the removed `ps2kbd` NEM driver from the image lists (NeoDOS #393).**
+  IRQ1 decodes PS/2 scancodes directly in NeoKBD, so the driver no longer
+  exists. The image already skipped it; the boot/system discovery lists now
+  match, removing the spurious build failure.
+
 ## v0.7.0 (2026-12-06)
 
 ### Added
