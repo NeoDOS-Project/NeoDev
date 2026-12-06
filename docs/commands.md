@@ -114,6 +114,19 @@ neodev vm create  [--backend qemu|virtualbox] [--net user|bridged|none]
 neodev vm delete  [--backend qemu|virtualbox]
 ```
 
+## NXE Metadata
+
+```text
+neodev nxe-meta <crate-dir|Cargo.toml> [--blob <out>] [--inject <file.nxe>] [--arch <arch>]
+```
+
+Reads a crate's `Cargo.toml` (`[package]` and `[package.metadata.nxe]`) and
+prints the `.note.neodos` metadata that `neodev build` embeds in the NXE.
+`--blob` writes the raw ELF note, `--inject` adds or refreshes the note in an
+existing ELF. Injection only appends a `PT_NOTE` segment and a non-allocated
+`SHT_NOTE` section, so `PT_LOAD` segments and the kernel loader are untouched;
+re-running it with the same input is a no-op.
+
 ## Other
 
 ```text
