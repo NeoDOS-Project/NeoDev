@@ -1029,17 +1029,20 @@ pub fn create_gpt_image(cfg: &Config, esp_image: &Path, neodos_image: &Path, out
 
 fn ensure_gen_hiv(cfg: &Config) -> Result<()> {
     let gen_hiv_path = cfg.neodos_root.join("tools").join("gen-hiv").join("target").join("release").join("gen-hiv");
-    if !gen_hiv_path.exists() {
-        println!("  {} Building gen-hiv...", "[*]".bold().cyan());
-        let status = Command::new("cargo")
-            .args(["build", "--release"])
-            .current_dir(cfg.neodos_root.join("tools").join("gen-hiv"))
-            .status()
-            .context("Failed to build gen-hiv")?;
-        if !status.success() {
-            anyhow::bail!("gen-hiv build failed");
-        }
+    // Always rebuild (cargo is incremental): an existing binary may predate a
+    // change to gen-hiv's sources, and silently regenerating the shipped hives
+    // with stale code produced an empty SOFTWARE hive after #89 added the NXE
+    // signature policy.
+    println!("  {} Ensuring gen-hiv is up to date...", "[*]".bold().cyan());
+    let status = Command::new("cargo")
+        .args(["build", "--release"])
+        .current_dir(cfg.neodos_root.join("tools").join("gen-hiv"))
+        .status()
+        .context("Failed to build gen-hiv")?;
+    if !status.success() {
+        anyhow::bail!("gen-hiv build failed");
     }
+    let _ = gen_hiv_path;
     Ok(())
 }
 

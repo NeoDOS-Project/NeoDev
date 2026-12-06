@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.7.2 (2026-12-06)
+
+### Fixed
+
+- **Rebuild `gen-hiv` before generating the registry hives.** The image builder
+  skipped the build when the binary existed, so a stale `gen-hiv` silently
+  regenerated `SOFTWARE.HIV` without recent keys (e.g. the NXE signature
+  policy). Cargo is incremental, so the rebuild is cheap and deterministic.
+
 ## v0.7.1 (2026-12-06)
 
 ### Changed
