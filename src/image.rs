@@ -869,7 +869,7 @@ fn collect_files(cfg: &Config, _disc: &Discovery) -> Result<Vec<FileEntry>> {
     }
 
     let nem_dir = format!("/tmp/nem_drivers_{}", std::process::id());
-    let boot_drivers = &["ps2kbd", "ps2mouse", "rtc", "serial"];
+    let boot_drivers = &["ps2mouse", "rtc", "serial"];
     let sys_drivers = &["acpi", "pci", "ata", "ahci", "e1000", "virtio-blk"];
     for nem_name in boot_drivers.iter().chain(sys_drivers) {
         let cat = if boot_drivers.contains(nem_name) { "BOOT" } else { "SYSTEM" };
