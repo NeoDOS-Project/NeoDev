@@ -5,6 +5,7 @@ mod clean;
 mod config;
 mod discovery;
 mod image;
+mod nxe_meta;
 mod rdp;
 mod report;
 mod run;
@@ -236,6 +237,22 @@ enum Commands {
     #[command(visible_alias = "deps")]
     CheckDeps,
 
+    /// Generate `.note.neodos` metadata from a Cargo.toml
+    #[command(visible_alias = "meta")]
+    NxeMeta {
+        /// Crate directory or Cargo.toml path
+        path: PathBuf,
+        /// Write the raw ELF note blob to this file
+        #[arg(long)]
+        blob: Option<PathBuf>,
+        /// Inject (or refresh) the note in an existing ELF (.nxe)
+        #[arg(long)]
+        inject: Option<PathBuf>,
+        /// Target architecture recorded in the note
+        #[arg(long, default_value = "x86_64")]
+        arch: String,
+    },
+
     /// Send commands to NeoDOS shell (automation)
     #[command(visible_alias = "s")]
     Shell {
@@ -390,6 +407,7 @@ fn main() -> Result<()> {
         Commands::List => cmd_list(&cfg),
         Commands::Nxp { all, name } => cmd_nxp(&cfg, &disc, *all, name.as_deref()),
         Commands::CheckDeps => cmd_check_deps(&cfg),
+        Commands::NxeMeta { path, blob, inject, arch } => cmd_nxe_meta(path, blob.as_deref(), inject.as_deref(), arch),
         Commands::Shell { action } => cmd_shell(&cfg, &disc, action),
         Commands::Vm { action } => cmd_vm(&cfg, action),
     }
@@ -471,7 +489,7 @@ fn cmd_build(
         // `embed_catalogs!` includes the generated .nlt at compile time, so
         // refresh them before building the NXEs.
         let _ = build::compile_nlt_files(cfg);
-        let _ = build::build_user_bins(disc)?;
+        let _ = build::build_user_bins(cfg, disc)?;
     }
     if nxl { let _ = build::build_nxl_libs(disc)?; }
     if nem { let _ = build::build_nem_drivers(disc)?; }
@@ -718,6 +736,54 @@ fn cmd_config(cfg: &config::Config) -> Result<()> {
     }
 
     report::print_discovery_report(cfg)?;
+    Ok(())
+}
+
+fn cmd_nxe_meta(path: &Path, blob: Option<&Path>, inject: Option<&Path>, arch: &str) -> Result<()> {
+    let manifest_path = nxe_meta::resolve_manifest_path(path);
+    let parsed = nxe_meta::parse_manifest(&manifest_path, arch)?;
+    let md = &parsed.metadata;
+
+    println!("{} NXE metadata for {}", "[*]".bold().cyan(), manifest_path.display());
+    println!("  Product:       {}", md.product_name);
+    println!("  Product ver:   {}", md.product_version);
+    println!("  File ver:      {}", md.file_version);
+    if let Some(v) = &md.description { println!("  Description:   {}", v); }
+    if let Some(v) = &md.author { println!("  Author:        {}", v); }
+    if let Some(v) = &md.license { println!("  License:       {}", v); }
+    if let Some(v) = &md.arch { println!("  Arch:          {}", v); }
+    println!("  Subsystem:     {}", match md.subsystem {
+        nxe_meta::SUBSYSTEM_NATIVE => "native",
+        nxe_meta::SUBSYSTEM_CONSOLE => "console",
+        nxe_meta::SUBSYSTEM_GUI => "gui",
+        other => return Err(anyhow::anyhow!("invalid subsystem value {other}")),
+    });
+    if let Some(v) = &md.language { println!("  Language:      {}", v); }
+    if let Some(v) = &md.min_kernel { println!("  Min kernel:    {}", v); }
+    if let Some(v) = &md.dependencies { println!("  Dependencies:  {}", v); }
+    if let Some(v) = &md.resource_dir { println!("  Resource dir:  {}", v); }
+    if let Some(v) = md.manifest_flags { println!("  Flags:         {:#x}", v); }
+    if let Some(v) = &md.original_filename { println!("  Original file: {}", v); }
+    println!("  Note size:     {} bytes", md.note_blob().len());
+
+    if !parsed.enabled {
+        println!("  {} generation disabled by [package.metadata.nxe] enabled = false", "[!]".bold().yellow());
+        if blob.is_some() || inject.is_some() {
+            anyhow::bail!("metadata generation is disabled for {}", manifest_path.display());
+        }
+        return Ok(());
+    }
+
+    if let Some(out) = blob {
+        let data = md.note_blob();
+        std::fs::write(out, &data).with_context(|| format!("cannot write {}", out.display()))?;
+        println!("{} Note blob written to {} ({} bytes)", "[✓]".bold().green(), out.display(), data.len());
+    }
+
+    if let Some(nxe) = inject {
+        let outcome = nxe_meta::inject_note(nxe, &md.encode_desc())?;
+        println!("{} Metadata {} in {}", "[✓]".bold().green(), outcome, nxe.display());
+    }
     Ok(())
 }
 

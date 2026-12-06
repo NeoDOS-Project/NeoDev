@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.7.0 (2026-12-06)
+
+### Added
+
+- **Automatic NXE metadata (#86).** `neodev build` now embeds a
+  `.note.neodos` ELF note in every user binary, generated from its
+  `Cargo.toml`: product name, version, file version, description, authors,
+  license, target architecture, subsystem and sorted dependency list, with
+  `[package.metadata.nxe]` overrides for subsystem, language, minimum kernel,
+  resource directory, original filename and manifest flags. Missing
+  `package.name`/`package.version`, invalid versions and unknown override keys
+  fail the build with a path-qualified error.
+
+  Injection appends the note as a `PT_NOTE` segment plus a non-allocated
+  `SHT_NOTE` section, leaving every `PT_LOAD` segment and load address intact;
+  the kernel loader is unaffected. Output is deterministic (ascending tags, no
+  timestamp) and idempotent: an identical note is left untouched, a same-size
+  note is rewritten in place, and a differently sized note is rejected so an
+  NXE never carries two competing notes.
+
+- **`neodev nxe-meta <crate>`** prints the generated metadata, writes the raw
+  note blob (`--blob`) or injects it into an existing `.nxe` (`--inject`).
+
+### Changed
+
+- `build_user_bins` takes the resolved configuration so the generated note
+  records the configured target architecture.
+
+
 ## v0.6.4 (2026-12-06)
 
 ### Fixed

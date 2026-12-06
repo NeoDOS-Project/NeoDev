@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::discovery::Discovery;
+use crate::nxe_meta;
 use crate::report;
 use anyhow::{Context, Result};
 use colored::*;
@@ -65,9 +66,15 @@ pub fn build_bootloader(cfg: &Config, disc: &Discovery) -> Result<bool> {
     Ok(ok)
 }
 
-pub fn build_user_bins(disc: &Discovery) -> Result<Vec<(String, bool)>> {
+pub fn build_user_bins(cfg: &Config, disc: &Discovery) -> Result<Vec<(String, bool)>> {
     let start = Instant::now();
     println!("{} Building user-mode binaries (NXE)...", "[*]".bold().cyan());
+    let arch = cfg
+        .kernel_target
+        .split('-')
+        .next()
+        .unwrap_or("x86_64")
+        .to_string();
 
     let mut results = vec![];
     for project in &disc.user_bins {
@@ -86,8 +93,20 @@ pub fn build_user_bins(disc: &Discovery) -> Result<Vec<(String, bool)>> {
             let dst = project.path.parent().unwrap().join(format!("{}.nxe", project.name));
             if src.exists() {
                 std::fs::copy(&src, &dst)?;
+                // `.note.neodos` comes from Cargo.toml, never from hand-kept
+                // constants (NeoDOS #86). The note lives outside every PT_LOAD,
+                // so the kernel loader does not see it.
+                let manifest = project
+                    .cargo_toml
+                    .clone()
+                    .unwrap_or_else(|| project.path.join("Cargo.toml"));
+                match nxe_meta::inject_manifest(&dst, &manifest, &arch)? {
+                    Some(outcome) => println!("{} [{}]", "[OK]".bold().green(), outcome),
+                    None => println!("{} [metadata disabled]", "[OK]".bold().green()),
+                }
+            } else {
+                println!("{} [binary not found]", "[FAIL]".bold().red());
             }
-            println!("{}", "[OK]".bold().green());
         } else {
             println!("{}", "[FAIL]".bold().red());
         }
@@ -263,7 +282,7 @@ pub fn build_all(cfg: &Config, disc: &Discovery) -> Result<BuildReport> {
 
     let kernel = build_kernel(cfg, disc).ok();
     let bootloader = build_bootloader(cfg, disc).ok();
-    let user_bins = build_user_bins(disc)?;
+    let user_bins = build_user_bins(cfg, disc)?;
     let nxl_libs = build_nxl_libs(disc)?;
     let nem_drivers = build_nem_drivers(disc)?;
     let duration = overall_start.elapsed();
