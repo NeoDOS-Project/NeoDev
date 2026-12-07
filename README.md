@@ -56,6 +56,9 @@ esp_size_mb = 100
 neodos_size_mb = 100
 kernel_target = "x86_64-unknown-none"
 bootloader_target = "x86_64-unknown-uefi"
+# Optional: binaries packed into /NeoDOS/System. Every other discovered
+# userbin/*.nxe goes to /NeoDOS/System/Tools automatically.
+system_bins = ["neoshell", "neoinit"]
 
 [vm]
 backend = "qemu"
