@@ -23,6 +23,10 @@ pub struct Config {
     pub kernel_target: String,
     pub bootloader_target: String,
     pub debug: bool,
+    /// Explicit `/NeoDOS/System` binaries. When non-empty, NeoDev uses this
+    /// project-owned list instead of the legacy hardcoded layout, and every
+    /// other discovered `.nxe` goes to `/NeoDOS/System/Tools`.
+    pub system_bins: Vec<String>,
     pub vbox_headless: bool,
     pub vbox_vrde: bool,
     pub vbox_vrde_port: u16,
@@ -101,6 +105,7 @@ impl Config {
             kernel_target: "x86_64-unknown-none".into(),
             bootloader_target: "x86_64-unknown-uefi".into(),
             debug: false,
+            system_bins: Vec::new(),
             vbox_headless: false,
             vbox_vrde: false,
             vbox_vrde_port: 5000,
@@ -119,6 +124,7 @@ impl Config {
             if let Some(v) = p.kernel_target { self.kernel_target = v; }
             if let Some(v) = p.bootloader_target { self.bootloader_target = v; }
             if let Some(v) = p.debug { self.debug = v; }
+            if let Some(v) = p.system_bins { self.system_bins = v; }
         }
         if let Some(v) = file.vm {
             if let Some(val) = v.backend { self.vm_backend = val; }
@@ -167,6 +173,7 @@ struct ProjectConfig {
     kernel_target: Option<String>,
     bootloader_target: Option<String>,
     debug: Option<bool>,
+    system_bins: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -259,6 +266,17 @@ mod tests {
         assert_eq!(cfg.vm_memory_mb, 1024);
         assert_eq!(cfg.vm_cpus, 4);
         assert_eq!(cfg.vm_network, "user");
+    }
+
+    #[test]
+    fn system_bins_are_project_configurable() {
+        let cfg = merged(
+            r#"
+            [project]
+            system_bins = ["neoshell", "neodisk"]
+            "#,
+        );
+        assert_eq!(cfg.system_bins, vec!["neoshell", "neodisk"]);
     }
 
     #[test]
