@@ -1202,6 +1202,16 @@ mod tests {
         (key.as_bytes().to_vec(), vec![0u8; DIRENTRY_SIZE])
     }
 
+    #[test]
+    fn direntry_reserves_security_and_xattr_padding() {
+        // The kernel DirEntryV2 stores `security_id` at 112..116 and
+        // `xattr_lba` at 116..120 (previously padding). The host builder must
+        // leave them zero so new image entries mean "default DACL/no xattrs".
+        let entry = make_direntry("A.TXT", 0x80, 0, 0, 0, &[], 0).unwrap();
+        assert_eq!(entry.len(), DIRENTRY_SIZE);
+        assert_eq!(&entry[112..120], &[0u8; 8]);
+    }
+
     /// Walk the serialized entries of a leaf and return their keys.
     /// Panics if any field runs past the block boundary.
     fn parse_leaf_keys(leaf: &[u8]) -> Vec<Vec<u8>> {
