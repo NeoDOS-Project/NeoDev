@@ -660,7 +660,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn collect_files(cfg: &Config, _disc: &Discovery) -> Result<Vec<FileEntry>> {
+fn collect_files(cfg: &Config, disc: &Discovery) -> Result<Vec<FileEntry>> {
     let mut files: Vec<FileEntry> = vec![];
     let root = &cfg.neodos_root;
 
@@ -699,7 +699,7 @@ fn collect_files(cfg: &Config, _disc: &Discovery) -> Result<Vec<FileEntry>> {
         "coreren", "coremd", "corerd", "drives", "ps", "coredir",
         "poweroff", "colors", "neokey",
         "nxres", "nxlocale", "nxverify", "neoget", "ping", "hostname", "neologon",
-        "who", "logoff",
+        "who", "logoff", "neodisk",
     ];
     let tools_nxe = &[
         "kill", "pri", "fsck", "ndreg", "loadnem", "progress",
@@ -711,12 +711,32 @@ fn collect_files(cfg: &Config, _disc: &Discovery) -> Result<Vec<FileEntry>> {
         "net",
     ];
 
-    for name in programs_nxe.iter().chain(tools_nxe) {
+    // Image layout: the project config owns the `/NeoDOS/System` list and
+    // every other discovered binary goes to `/NeoDOS/System/Tools`. When the
+    // project does not configure it, keep the historical lists so older
+    // checkouts keep booting.
+    let (system_bins, tools_bins): (Vec<String>, Vec<String>) = if cfg.system_bins.is_empty() {
+        (
+            programs_nxe.iter().map(|s| s.to_string()).collect(),
+            tools_nxe.iter().map(|s| s.to_string()).collect(),
+        )
+    } else {
+        let mut tools: Vec<String> = Vec::new();
+        for project in &disc.user_bins {
+            if !cfg.system_bins.iter().any(|n| n == &project.name)
+                && root.join("userbin").join(format!("{}.nxe", project.name)).exists()
+            {
+                tools.push(project.name.clone());
+            }
+        }
+        (cfg.system_bins.clone(), tools)
+    };
+    for name in system_bins.iter().chain(tools_bins.iter()) {
         // #398: system binaries live under `\NeoDOS\System`. A NE2 directory
         // leaf holds ~28 entries and multi-block directories are not
-        // implemented, so the tools keep a subdirectory instead of overflowing
-        // the core leaf.
-        let subdir = if programs_nxe.contains(name) { "NeoDOS/System" } else { "NeoDOS/System/Tools" };
+        // implemented, so the extra tools keep a subdirectory instead of
+        // overflowing the core leaf.
+        let subdir = if system_bins.contains(name) { "NeoDOS/System" } else { "NeoDOS/System/Tools" };
         let p = root.join("userbin").join(format!("{}.nxe", name));
         if p.exists() {
             let content = std::fs::read(&p)?;
