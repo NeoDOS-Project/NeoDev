@@ -4,6 +4,7 @@ mod check_deps;
 mod clean;
 mod config;
 mod discovery;
+mod durability;
 mod image;
 mod nxe_meta;
 mod rdp;
@@ -184,6 +185,21 @@ enum Commands {
         /// Hypervisor backend (default from config)
         #[arg(long)]
         backend: Option<String>,
+    },
+    /// QEMU reset/remount durability test (#975)
+    Durability {
+        /// Storage controller: ahci or nvme
+        #[arg(long, default_value = "ahci")]
+        storage: String,
+        /// Timeout in seconds for each boot/command
+        #[arg(long, default_value_t = 180)]
+        timeout: u64,
+        /// Hypervisor backend (qemu only)
+        #[arg(long)]
+        backend: Option<String>,
+        /// Keep the disk image after the test (the file is removed on success)
+        #[arg(long)]
+        keep_disk: bool,
     },
     /// Run DHCP integration test
     Dhcp {
@@ -399,6 +415,8 @@ fn main() -> Result<()> {
         Commands::Rdp { .. } => unreachable!("RDP is dispatched before project discovery"),
         Commands::Test { storage, kvm, iterations, timeout, stall_retries, keep_disk, backend } =>
             cmd_test(&cfg, &disc, storage, *kvm, *iterations, *timeout, *stall_retries, *keep_disk, backend.as_deref()),
+        Commands::Durability { storage, timeout, backend, keep_disk } =>
+            durability::run(&cfg, &disc, storage, *timeout, backend.as_deref(), *keep_disk),
         Commands::Dhcp { backend, timeout } =>
             cmd_dhcp(&cfg, &disc, backend.as_deref(), *timeout),
         Commands::Clean { all, kernel, bootloader, userbin, nxl, nem, images } =>
@@ -645,8 +663,9 @@ fn cmd_test(
     let storage = match storage_str {
         "ahci" => StorageMode::Ahci,
         "ata" => StorageMode::Ata,
+        "nvme" => StorageMode::Nvme,
         "virtio" => StorageMode::Virtio,
-        _ => anyhow::bail!("Unknown storage mode: {}. Use: ahci, ata, virtio", storage_str),
+        _ => anyhow::bail!("Unknown storage mode: {}. Use: ahci, ata, nvme, virtio", storage_str),
     };
 
     let mut cfg = cfg.clone();
