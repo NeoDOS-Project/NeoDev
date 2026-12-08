@@ -1136,6 +1136,25 @@ pub fn generate_test_hive(cfg: &Config, enable_network_test: bool) -> Result<Pat
     Ok(backup)
 }
 
+/// Build a SYSTEM hive with tests and the two-boot durability probe enabled
+/// (#975). Returns the backup path for `restore_hive`.
+pub fn generate_durability_hive(cfg: &Config) -> Result<PathBuf> {
+    ensure_gen_hiv(cfg)?;
+    let gen_hiv = cfg.neodos_root.join("tools").join("gen-hiv").join("target").join("release").join("gen-hiv");
+    let orig = cfg.neodos_root.join("data").join("system.hiv");
+    let backup = cfg.neodos_root.join("data").join("system.hiv.bak");
+    if orig.exists() { std::fs::copy(&orig, &backup)?; }
+    let status = Command::new(&gen_hiv)
+        .arg(&orig)
+        .arg("--enable-tests")
+        .arg("--enable-durability")
+        .status()
+        .context("Failed to run gen-hiv for the durability hive")?;
+    if !status.success() { anyhow::bail!("Durability registry hive generation failed"); }
+    println!("{} Durability SYSTEM.HIV: {}", "[✓]".bold().green(), orig.display());
+    Ok(backup)
+}
+
 pub fn restore_hive(cfg: &Config) -> Result<()> {
     let orig = cfg.neodos_root.join("data").join("system.hiv");
     let backup = cfg.neodos_root.join("data").join("system.hiv.bak");

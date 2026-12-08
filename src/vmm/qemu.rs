@@ -165,6 +165,7 @@ impl HypervisorBackend for QemuBackend {
         let disk_image = &vmcfg.disk_image;
         match vmcfg.storage_mode {
             StorageMode::Ahci => { cmd.args(["-device", "ahci,id=ahci", "-drive", &format!("if=none,format=raw,file={},id=mydisk", disk_image.display()), "-device", "ide-hd,drive=mydisk,bus=ahci.0"]); }
+            StorageMode::Nvme => { cmd.args(["-drive", &format!("if=none,format=raw,file={},id=nvm", disk_image.display()), "-device", "nvme,serial=deadbeef,drive=nvm"]); }
             StorageMode::Virtio => { cmd.args(["-drive", &format!("if=none,format=raw,file={},id=virtioblk", disk_image.display()), "-device", "virtio-blk-pci,disable-modern=on,drive=virtioblk"]); }
             _ => { cmd.args(["-drive", &format!("format=raw,file={},index=0,media=disk", disk_image.display())]); }
         }
@@ -198,10 +199,19 @@ impl HypervisorBackend for QemuBackend {
     }
 
     fn reset(&self, _cfg: &Config, _vmcfg: &VmConfig) -> Result<()> {
-        if let Ok(mut stream) = std::net::TcpStream::connect_timeout(&"127.0.0.1:4444".parse().unwrap(), Duration::from_secs(2)) {
-            use std::io::Write; let _ = stream.write_all(b"system_reset\n"); println!("  Reset command sent via QEMU monitor");
-        } else { anyhow::bail!("Cannot reset: QEMU monitor not reachable on :4444"); }
-        Ok(())
+        // Interactive runs expose HMP on 4444; headless runs use 4446.
+        for port in [4446, 4444] {
+            if let Ok(mut stream) = std::net::TcpStream::connect_timeout(
+                &format!("127.0.0.1:{port}").parse().unwrap(),
+                Duration::from_secs(2),
+            ) {
+                use std::io::Write;
+                let _ = stream.write_all(b"system_reset\n");
+                println!("  Reset command sent via QEMU monitor :{port}");
+                return Ok(());
+            }
+        }
+        anyhow::bail!("Cannot reset: QEMU monitor not reachable on :4446/:4444");
     }
 
     fn status(&self, _cfg: &Config, _vmcfg: &VmConfig) -> Result<VmStatus> {

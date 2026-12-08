@@ -2,6 +2,8 @@ mod qemu;
 mod serial;
 mod vbox;
 
+pub use serial::SerialMonitor;
+
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
