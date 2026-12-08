@@ -179,6 +179,16 @@ impl HypervisorBackend for QemuBackend {
             StorageMode::Virtio => { cmd.args(["-drive", &format!("if=none,format=raw,file={},id=virtioblk", disk_image.display()), "-device", "virtio-blk-pci,disable-modern=on,drive=virtioblk"]); }
             _ => { cmd.args(["-drive", &format!("format=raw,file={},index=0,media=disk", disk_image.display())]); }
         }
+        for (i, extra) in vmcfg.extra_disks.iter().enumerate() {
+            let id = format!("extra{i}");
+            cmd.args(["-drive", &format!("if=none,format=raw,file={},id={id}", extra.display())]);
+            match vmcfg.storage_mode {
+                StorageMode::Ahci => { cmd.args(["-device", &format!("ide-hd,drive={id},bus=ahci.1")]); }
+                StorageMode::Nvme => { cmd.args(["-device", &format!("nvme,serial=extra{i},drive={id}")]); }
+                StorageMode::Virtio => { cmd.args(["-device", &format!("virtio-blk-pci,disable-modern=on,drive={id}")]); }
+                StorageMode::Ata => { cmd.args(["-device", &format!("ide-hd,drive={id}")]); }
+            }
+        }
 
         cmd.args(["-netdev", "user,id=net0,net=10.0.1.0/24,dhcpstart=10.0.1.80,host=10.0.1.1", "-device", "e1000,netdev=net0",
                   "-m", &format!("{}M", vmcfg.memory_mb)]);

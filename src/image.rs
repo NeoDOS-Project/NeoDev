@@ -676,6 +676,19 @@ fn collect_files(cfg: &Config, disc: &Discovery) -> Result<Vec<FileEntry>> {
         files.push(FileEntry { name: (*dir).into(), content: vec![], mode: MODE_DIR | PERM_R | PERM_W, is_dir: true });
     }
 
+    // Host-provided shell script for the new-disk write test. Keeping the
+    // commands in the host test script (not in the guest binary) lets the test
+    // change without rebuilding the kernel/neodisk.
+    let shelltest = root.join("data").join("SHELLTEST.CMD");
+    if shelltest.exists() {
+        files.push(FileEntry {
+            name: "/SHELLTEST.CMD".into(),
+            content: std::fs::read(&shelltest)?,
+            mode: MODE_FILE | PERM_R | PERM_W,
+            is_dir: false,
+        });
+    }
+
     let hiv_path = root.join("data").join("system.hiv");
     if hiv_path.exists() {
         let content = std::fs::read(&hiv_path)?;
