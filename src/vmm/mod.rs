@@ -24,6 +24,8 @@ pub struct VmConfig {
     pub gdb: bool,
     pub gdb_port: u16,
     pub storage_mode: StorageMode,
+    /// Additional raw disks for integration tests (never boot disks).
+    pub extra_disks: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -103,6 +105,7 @@ pub fn vmcfg_from_config_net(cfg: &Config, net_override: Option<&str>) -> VmConf
         serial_file: Some(cfg.neodos_root.join("vbox_serial.log")),
         network, headless: false, gdb: false, gdb_port: 1234,
         storage_mode: StorageMode::Ahci,
+        extra_disks: Vec::new(),
     }
 }
 

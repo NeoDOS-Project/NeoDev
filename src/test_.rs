@@ -123,6 +123,7 @@ fn run_single_test(cfg: &Config, opts: &TestOptions) -> Result<TestResult> {
         efi: true, disk_image: disk_image.clone(), disk_vdi: cfg.neodos_root.join("disk_image.vdi"),
         serial_file: Some(serial_path), network: vmm::NetworkMode::User,
         headless: true, gdb: false, gdb_port: 1234, storage_mode: opts.storage,
+        extra_disks: Vec::new(),
     };
 
     let backend_ref: &dyn vmm::HypervisorBackend = backend.as_ref();
@@ -465,6 +466,7 @@ pub fn run_dhcp_test(cfg: &Config, disc: &Discovery, backend: &str, timeout_secs
             efi: true, disk_image: disk_image.clone(), disk_vdi: cfg.neodos_root.join("disk_image.vdi"),
             serial_file: Some(serial_path), network: NetworkMode::Bridged,
             headless: true, gdb: false, gdb_port: 1234, storage_mode: StorageMode::Ahci,
+            extra_disks: Vec::new(),
         };
 
         vbox_backend.ensure_vm(cfg, &vmcfg)?;
@@ -511,6 +513,7 @@ pub fn run_dhcp_test_qemu(cfg: &Config, disc: &Discovery, timeout_secs: u64) -> 
             efi: true, disk_image: disk_image.clone(), disk_vdi: cfg.neodos_root.join("disk_image.vdi"),
             serial_file: Some(serial_path), network: NetworkMode::User,
             headless: true, gdb: false, gdb_port: 1234, storage_mode: StorageMode::Ahci,
+            extra_disks: Vec::new(),
         };
 
         println!("  Starting QEMU...");

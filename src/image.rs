@@ -1159,6 +1159,24 @@ pub fn generate_durability_hive(cfg: &Config) -> Result<PathBuf> {
     Ok(backup)
 }
 
+/// SYSTEM hive with tests and the new-disk neodisk format probe enabled.
+pub fn generate_neodisk_hive(cfg: &Config) -> Result<PathBuf> {
+    ensure_gen_hiv(cfg)?;
+    let gen_hiv = cfg.neodos_root.join("tools").join("gen-hiv").join("target").join("release").join("gen-hiv");
+    let orig = cfg.neodos_root.join("data").join("system.hiv");
+    let backup = cfg.neodos_root.join("data").join("system.hiv.bak");
+    if orig.exists() { std::fs::copy(&orig, &backup)?; }
+    let status = Command::new(&gen_hiv)
+        .arg(&orig)
+        .arg("--enable-tests")
+        .arg("--enable-neodisk-test")
+        .status()
+        .context("Failed to run gen-hiv for the neodisk format hive")?;
+    if !status.success() { anyhow::bail!("Neodisk format registry hive generation failed"); }
+    println!("{} Neodisk format SYSTEM.HIV: {}", "[✓]".bold().green(), orig.display());
+    Ok(backup)
+}
+
 pub fn restore_hive(cfg: &Config) -> Result<()> {
     let orig = cfg.neodos_root.join("data").join("system.hiv");
     let backup = cfg.neodos_root.join("data").join("system.hiv.bak");
