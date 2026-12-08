@@ -411,6 +411,10 @@ pub fn build_ne2_image(cfg: &Config, disc: &Discovery, output: &Path, label: &st
             for sub in &subdirs {
                 let name = sub.rsplit('/').next().unwrap_or("").as_bytes();
                 let lba = dir_lba_map.get(sub).copied().unwrap_or(0);
+                // Block 1 is the free-list node in builder images and blocks
+                // 0/1 are reserved. An empty directory must use 0, never a
+                // reserved LBA (deep fsck rejects <2).
+                let lba = if lba < 2 { 0 } else { lba };
                 if let Some((_, v)) = entries.iter_mut().find(|(k, _)| k.as_slice() == name) {
                     put_u64_le(v, 99, lba);
                 }
