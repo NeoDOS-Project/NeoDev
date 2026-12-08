@@ -6,6 +6,7 @@ mod config;
 mod discovery;
 mod durability;
 mod image;
+mod neodisk_test;
 mod nxe_meta;
 mod rdp;
 mod report;
@@ -200,6 +201,15 @@ enum Commands {
         /// Keep the disk image after the test (the file is removed on success)
         #[arg(long)]
         keep_disk: bool,
+    },
+    /// New-disk format test through the neodisk binary
+    NeodiskTest {
+        /// Timeout in seconds
+        #[arg(long, default_value_t = 240)]
+        timeout: u64,
+        /// Hypervisor backend (qemu only)
+        #[arg(long)]
+        backend: Option<String>,
     },
     /// Run DHCP integration test
     Dhcp {
@@ -417,6 +427,8 @@ fn main() -> Result<()> {
             cmd_test(&cfg, &disc, storage, *kvm, *iterations, *timeout, *stall_retries, *keep_disk, backend.as_deref()),
         Commands::Durability { storage, timeout, backend, keep_disk } =>
             durability::run(&cfg, &disc, storage, *timeout, backend.as_deref(), *keep_disk),
+        Commands::NeodiskTest { timeout, backend } =>
+            neodisk_test::run(&cfg, &disc, *timeout, backend.as_deref()),
         Commands::Dhcp { backend, timeout } =>
             cmd_dhcp(&cfg, &disc, backend.as_deref(), *timeout),
         Commands::Clean { all, kernel, bootloader, userbin, nxl, nem, images } =>

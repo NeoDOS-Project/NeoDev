@@ -53,6 +53,7 @@ pub fn run_vm(cfg: &Config, opts: &RunOptions) -> Result<()> {
             StorageMode::Nvme => vmm::StorageMode::Nvme,
             StorageMode::Virtio => vmm::StorageMode::Virtio,
         },
+        extra_disks: Vec::new(),
     };
 
     backend.run(cfg, &vmcfg)

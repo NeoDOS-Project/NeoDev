@@ -771,6 +771,7 @@ mod tests {
             gdb: false,
             gdb_port: 1234,
             storage_mode: crate::vmm::StorageMode::Ahci,
+            extra_disks: Vec::new(),
         };
         let err = ensure_vdi_current(&vmcfg).unwrap_err();
         assert!(format!("{:#}", err).contains("not found"));

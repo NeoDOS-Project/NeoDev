@@ -61,6 +61,7 @@ pub fn run(
         gdb: false,
         gdb_port: 1234,
         storage_mode: storage,
+        extra_disks: Vec::new(),
     };
 
     // First boot: write + flush, then SIGKILL to model a power loss.
