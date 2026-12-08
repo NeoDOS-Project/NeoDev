@@ -89,5 +89,9 @@ fn build_image(cfg: &Config, disc: &Discovery) -> Result<()> {
 }
 
 fn tail(text: &str) -> String {
-    text[text.len().saturating_sub(1200)..].to_string()
+    let mut start = text.len().saturating_sub(1200);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_string()
 }
