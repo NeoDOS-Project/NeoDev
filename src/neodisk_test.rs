@@ -39,6 +39,7 @@ pub fn run(cfg: &Config, disc: &Discovery, timeout_secs: u64, backend: Option<&s
         disk_vdi: cfg.neodos_root.join("disk_image.vdi"),
         serial_file: Some(serial.clone()),
         network: NetworkMode::None,
+        resolution: cfg.vm_resolution,
         headless: true,
         gdb: false,
         gdb_port: 1234,

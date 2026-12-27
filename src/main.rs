@@ -129,6 +129,11 @@ enum Commands {
         /// Serial output to file instead of stdio
         #[arg(long)]
         serial: Option<String>,
+        /// Guest display resolution: WIDTHxHEIGHT (e.g. 1024x768), "none"
+        /// (disable GOP for serial-fallback testing), or "default".
+        /// Overrides [vm] resolution.
+        #[arg(long, value_name = "SPEC")]
+        resolution: Option<String>,
         /// Hypervisor backend (default from config)
         #[arg(long)]
         backend: Option<String>,
@@ -183,6 +188,11 @@ enum Commands {
         /// every iteration (tests leave the volume mutated)
         #[arg(long)]
         keep_disk: bool,
+        /// Guest display resolution: WIDTHxHEIGHT (e.g. 1024x768), "none"
+        /// (disable GOP for serial-fallback testing), or "default".
+        /// Overrides [vm] resolution.
+        #[arg(long, value_name = "SPEC")]
+        resolution: Option<String>,
         /// Hypervisor backend (default from config)
         #[arg(long)]
         backend: Option<String>,
@@ -420,11 +430,11 @@ fn main() -> Result<()> {
             cmd_build(&cfg, &disc, *kernel, *bootloader, *userbin, *nxl, *nem, *all, *quick, *image, *neodos_size, *neodos_blocks, *enable_tests, *enable_network_test),
         Commands::Image { output, esp_size, neodos_size, blocks, label, no_build, enable_tests, enable_network_test } =>
             cmd_image(&cfg, &disc, output, *esp_size, *neodos_size, *blocks, label, *no_build, *enable_tests, *enable_network_test),
-        Commands::Run { storage, net, kvm, gdb, bdm, headless, serial, backend } =>
-            cmd_run(&cfg, storage, net.as_deref(), *kvm, *gdb, *bdm, *headless, serial.as_deref(), backend.as_deref()),
+        Commands::Run { storage, net, kvm, gdb, bdm, headless, serial, resolution, backend } =>
+            cmd_run(&cfg, storage, net.as_deref(), *kvm, *gdb, *bdm, *headless, resolution.as_deref(), serial.as_deref(), backend.as_deref()),
         Commands::Rdp { .. } => unreachable!("RDP is dispatched before project discovery"),
-        Commands::Test { storage, kvm, iterations, timeout, stall_retries, keep_disk, backend } =>
-            cmd_test(&cfg, &disc, storage, *kvm, *iterations, *timeout, *stall_retries, *keep_disk, backend.as_deref()),
+        Commands::Test { storage, kvm, iterations, timeout, stall_retries, keep_disk, resolution, backend } =>
+            cmd_test(&cfg, &disc, storage, *kvm, *iterations, *timeout, *stall_retries, *keep_disk, resolution.as_deref(), backend.as_deref()),
         Commands::Durability { storage, timeout, backend, keep_disk } =>
             durability::run(&cfg, &disc, storage, *timeout, backend.as_deref(), *keep_disk),
         Commands::NeodiskTest { timeout, backend } =>
@@ -586,7 +596,7 @@ fn cmd_image(
 fn cmd_run(
     cfg: &config::Config,
     storage_str: &str, net_str: Option<&str>, kvm: bool, gdb: bool, bdm: bool,
-    headless: Option<bool>, serial: Option<&str>, backend: Option<&str>,
+    headless: Option<bool>, resolution: Option<&str>, serial: Option<&str>, backend: Option<&str>,
 ) -> Result<()> {
     let storage = match storage_str {
         "ahci" => run::StorageMode::Ahci,
@@ -604,6 +614,9 @@ fn cmd_run(
     }
     if bdm {
         cfg.qemu_bdm = true;
+    }
+    if let Some(spec) = resolution {
+        cfg.vm_resolution = config::Resolution::parse(spec)?;
     }
 
     let net = parse_net_mode(net_str.unwrap_or(&cfg.vm_network))?;
@@ -669,7 +682,7 @@ fn cmd_test(
     cfg: &config::Config,
     disc: &discovery::Discovery,
     storage_str: &str, kvm: bool, iterations: u32, timeout: u64, stall_retries: u32, keep_disk: bool,
-    backend: Option<&str>,
+    resolution: Option<&str>, backend: Option<&str>,
 ) -> Result<()> {
     use vmm::StorageMode;
     let storage = match storage_str {
@@ -683,6 +696,9 @@ fn cmd_test(
     let mut cfg = cfg.clone();
     if kvm {
         cfg.qemu_kvm = true;
+    }
+    if let Some(spec) = resolution {
+        cfg.vm_resolution = config::Resolution::parse(spec)?;
     }
     let actual_backend = backend.unwrap_or(&cfg.vm_backend);
 
@@ -747,6 +763,7 @@ fn cmd_config(cfg: &config::Config) -> Result<()> {
     println!("  VM memory:         {} MB", cfg.vm_memory_mb);
     println!("  VM CPUs:           {}", cfg.vm_cpus);
     println!("  VM network:        {}", cfg.vm_network);
+    println!("  VM resolution:     {}", cfg.vm_resolution);
     println!("  OVMF code:         {}", cfg.ovmf_code.display());
     println!("  OVMF vars:         {}", cfg.ovmf_vars_template.display());
     println!("  VBox headless:     {}", cfg.vbox_headless);

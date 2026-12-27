@@ -13,6 +13,8 @@ backend = "qemu"
 memory = 512
 cpus = 2
 network = "user"
+# Optional display policy: "1280x800" (EDID/GOP mode), "none" (no GOP) or "default"
+# resolution = "1280x800"
 
 [qemu]
 kvm = false

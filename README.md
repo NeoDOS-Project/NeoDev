@@ -33,8 +33,9 @@ neodev test
 | `neodev image` | Create NE2, ESP, and GPT disk image |
 | `neodev run` | Run NeoDOS in VM (QEMU default) |
 | `neodev run --kvm --gdb` | KVM acceleration + GDB server |
+| `neodev run --resolution 1024x768` | Choose the guest GOP resolution (or `none` for no GOP) |
 | `neodev rdp` | Connect to the VM's RDP/VRDE endpoint with a local client |
-| `neodev test` | Run automated tests in headless VM |
+| `neodev test` | Run automated tests in headless VM (`--resolution` supported too) |
 | `neodev clean` | Remove build artifacts |
 | `neodev list` | List discovered projects |
 | `neodev config` | Show current configuration |
@@ -65,6 +66,8 @@ backend = "qemu"
 memory = 512
 cpus = 2
 network = "user"
+# Optional display policy: WIDTHxHEIGHT (EDID/GOP mode), "none" (no GOP), "default"
+# resolution = "1280x800"
 
 [qemu]
 kvm = false

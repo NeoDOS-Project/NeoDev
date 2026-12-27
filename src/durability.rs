@@ -57,6 +57,7 @@ pub fn run(
         disk_vdi: cfg.neodos_root.join("disk_image.vdi"),
         serial_file: None,
         network: NetworkMode::None,
+        resolution: cfg.vm_resolution,
         headless: true,
         gdb: false,
         gdb_port: 1234,
