@@ -1,7 +1,98 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::env;
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+/// Guest display resolution selected for the VM.
+///
+/// `Fixed` asks both backends for a UEFI GOP mode with that preferred size;
+/// `Disabled` removes the graphics device so the OS can be tested on its
+/// serial/no-GOP fallback path; `Default` leaves the backend default untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum Resolution {
+    #[default]
+    Default,
+    Fixed { width: u32, height: u32 },
+    Disabled,
+}
+
+impl Resolution {
+    /// Maximum accepted edge length (EDID/product limits are far below this;
+    /// the cap just prevents absurd values from reaching the hypervisors).
+    pub const MAX_DIM: u32 = 16384;
+
+    pub fn parse(spec: &str) -> Result<Self> {
+        let spec = spec.trim();
+        if spec.is_empty()
+            || spec.eq_ignore_ascii_case("default")
+            || spec.eq_ignore_ascii_case("auto")
+        {
+            return Ok(Self::Default);
+        }
+        if spec.eq_ignore_ascii_case("none")
+            || spec.eq_ignore_ascii_case("off")
+            || spec.eq_ignore_ascii_case("no-gop")
+            || spec.eq_ignore_ascii_case("nogop")
+        {
+            return Ok(Self::Disabled);
+        }
+        let (w, h) = spec.split_once(['x', 'X']).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid resolution '{}': use WIDTHxHEIGHT (for example 1280x800), 'none' (no GOP) or 'default'",
+                spec
+            )
+        })?;
+        let width = w.trim().parse::<u32>().map_err(|_| {
+            anyhow::anyhow!("Invalid resolution width in '{}': expected a positive integer", spec)
+        })?;
+        let height = h.trim().parse::<u32>().map_err(|_| {
+            anyhow::anyhow!("Invalid resolution height in '{}': expected a positive integer", spec)
+        })?;
+        if width == 0 || height == 0 || width > Self::MAX_DIM || height > Self::MAX_DIM {
+            bail!(
+                "Invalid resolution '{}': width and height must be between 1 and {}",
+                spec,
+                Self::MAX_DIM
+            );
+        }
+        Ok(Self::Fixed { width, height })
+    }
+}
+
+impl FromStr for Resolution {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s)
+    }
+}
+
+impl TryFrom<String> for Resolution {
+    type Error = String;
+
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        Resolution::parse(&value).map_err(|e| e.to_string())
+    }
+}
+
+impl From<Resolution> for String {
+    fn from(value: Resolution) -> Self {
+        value.to_string()
+    }
+}
+
+impl fmt::Display for Resolution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Resolution::Default => write!(f, "default"),
+            Resolution::Fixed { width, height } => write!(f, "{width}x{height}"),
+            Resolution::Disabled => write!(f, "none"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -18,6 +109,7 @@ pub struct Config {
     pub vm_memory_mb: u32,
     pub vm_cpus: u32,
     pub vm_network: String,
+    pub vm_resolution: Resolution,
     pub qemu_kvm: bool,
     pub qemu_bdm: bool,
     pub kernel_target: String,
@@ -43,14 +135,14 @@ impl Config {
         if let Ok(home) = env::var("HOME") {
             let global = PathBuf::from(home).join(".config/neodev/neodev.toml");
             if global.exists() {
-                cfg.merge_file(read_config_file(&global)?);
+                cfg.merge_file(read_config_file(&global)?)?;
             }
         }
 
         // 2. Load project config (neodev.toml in neodos_root)
         let project_cfg = neodos_root.join("neodev.toml");
         if project_cfg.exists() {
-            cfg.merge_file(read_config_file(&project_cfg)?);
+            cfg.merge_file(read_config_file(&project_cfg)?)?;
         }
 
         // 3. Load explicit config path (overrides all). A path that was
@@ -60,7 +152,7 @@ impl Config {
             if !path.exists() {
                 anyhow::bail!("Config file not found: {}", path.display());
             }
-            cfg.merge_file(read_config_file(path)?);
+            cfg.merge_file(read_config_file(path)?)?;
         }
 
         // 4. Apply environment variable overrides
@@ -100,6 +192,7 @@ impl Config {
             vm_memory_mb: 512,
             vm_cpus: 1,
             vm_network: "user".into(),
+            vm_resolution: Resolution::Default,
             qemu_kvm: false,
             qemu_bdm: false,
             kernel_target: "x86_64-unknown-none".into(),
@@ -115,7 +208,7 @@ impl Config {
         }
     }
 
-    fn merge_file(&mut self, file: ConfigFile) {
+    fn merge_file(&mut self, file: ConfigFile) -> Result<()> {
         if let Some(p) = file.project {
             if let Some(v) = p.esp_size_mb { self.esp_size_mb = v; }
             if let Some(v) = p.neodos_size_mb { self.neodos_size_mb = v; }
@@ -131,6 +224,10 @@ impl Config {
             if let Some(val) = v.memory { self.vm_memory_mb = val; }
             if let Some(val) = v.cpus { self.vm_cpus = val; }
             if let Some(val) = v.network { self.vm_network = val; }
+            if let Some(val) = v.resolution {
+                self.vm_resolution = Resolution::parse(&val)
+                    .with_context(|| format!("Invalid [vm] resolution '{}'", val))?;
+            }
         }
         if let Some(q) = file.qemu {
             if let Some(val) = q.kvm { self.qemu_kvm = val; }
@@ -146,6 +243,7 @@ impl Config {
             if let Some(val) = v.vrde_certificate { self.vbox_vrde_certificate = Some(val); }
             if let Some(val) = v.vrde_private_key { self.vbox_vrde_private_key = Some(val); }
         }
+        Ok(())
     }
 }
 
@@ -182,6 +280,7 @@ struct VmConfig {
     memory: Option<u32>,
     cpus: Option<u32>,
     network: Option<String>,
+    resolution: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -209,7 +308,7 @@ mod tests {
     fn merged(toml_str: &str) -> Config {
         let mut cfg = Config::default(Path::new("/tmp/neodos"));
         let file: ConfigFile = toml::from_str(toml_str).expect("valid TOML");
-        cfg.merge_file(file);
+        cfg.merge_file(file).expect("valid config values");
         cfg
     }
 
@@ -292,6 +391,35 @@ mod tests {
         cfg.vm_network = "briged".into();
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("Invalid [vm] network"));
+    }
+
+    #[test]
+    fn resolution_spec_parses_and_formats() {
+        assert_eq!(Resolution::parse("1280x800").unwrap(), Resolution::Fixed { width: 1280, height: 800 });
+        assert_eq!(Resolution::parse(" 640X480 ").unwrap(), Resolution::Fixed { width: 640, height: 480 });
+        assert_eq!(Resolution::parse("none").unwrap(), Resolution::Disabled);
+        assert_eq!(Resolution::parse("no-gop").unwrap(), Resolution::Disabled);
+        assert_eq!(Resolution::parse("default").unwrap(), Resolution::Default);
+        assert_eq!(Resolution::Fixed { width: 1024, height: 768 }.to_string(), "1024x768");
+        assert_eq!(Resolution::Disabled.to_string(), "none");
+        assert_eq!(Resolution::Default.to_string(), "default");
+        assert!(Resolution::parse("0x480").is_err());
+        assert!(Resolution::parse("1024x").is_err());
+        assert!(Resolution::parse("1024*768").is_err());
+        assert!(Resolution::parse("999999x768").is_err());
+    }
+
+    #[test]
+    fn vm_resolution_config_is_parsed_and_validated() {
+        let cfg = merged("[vm]\nresolution = \"1024x768\"\n");
+        assert_eq!(cfg.vm_resolution, Resolution::Fixed { width: 1024, height: 768 });
+        let cfg = merged("[vm]\nresolution = \"none\"\n");
+        assert_eq!(cfg.vm_resolution, Resolution::Disabled);
+
+        let mut cfg = Config::default(Path::new("/tmp/neodos"));
+        let file: ConfigFile = toml::from_str("[vm]\nresolution = \"wide\"\n").unwrap();
+        let err = cfg.merge_file(file).unwrap_err().to_string();
+        assert!(err.contains("Invalid [vm] resolution"), "unexpected error: {err}");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{Config, Resolution};
 use crate::vmm::{HypervisorBackend, NetworkMode, StorageMode, VmConfig, VmInstance, VmStatus};
 use anyhow::{Context, Result};
 use colored::*;
@@ -69,6 +69,9 @@ impl HypervisorBackend for QemuBackend {
         cmd.args(["-cpu", cpu]);
         println!("  QEMU CPUs:    {}", vmcfg.cpus);
         println!("  QEMU CPU:     {}", cpu);
+        let display = display_args(vmcfg.resolution);
+        if !display.is_empty() { cmd.args(&display); }
+        println!("  QEMU Display: {}", vmcfg.resolution);
         cmd.args(["-monitor", "telnet:127.0.0.1:4444,server,nowait"]);
         cmd.args(["-monitor", "tcp:127.0.0.1:4445,server,nowait"]);
         println!("  QEMU Monitor: localhost:4444");
@@ -163,6 +166,9 @@ impl HypervisorBackend for QemuBackend {
         let cpu = select_cpu_model(accel == "tcg", cpu_env.as_deref());
         cmd.args(["-cpu", cpu]);
         println!("  QEMU CPU:     {}", cpu);
+        let display = display_args(vmcfg.resolution);
+        if !display.is_empty() { cmd.args(&display); }
+        println!("  QEMU Display: {}", vmcfg.resolution);
         cmd.args(["-monitor", "telnet:127.0.0.1:4446,server,nowait"]);
         cmd.args(["-monitor", "tcp:127.0.0.1:4445,server,nowait"]);
         cmd.args(["-display", "none", "-no-reboot"]);
@@ -249,6 +255,25 @@ fn which(cmd: &str) -> Option<std::path::PathBuf> {
     })
 }
 
+/// Build the QEMU display arguments for a resolution policy.
+///
+/// `Fixed` uses a std VGA device with EDID advertising the requested preferred
+/// mode (OVMF/GOP adopts it). `Disabled` omits the VGA device entirely so the
+/// firmware exposes no GOP (`-vga none`). `Default` adds nothing and keeps
+/// QEMU's normal default display.
+pub(crate) fn display_args(resolution: Resolution) -> Vec<String> {
+    match resolution {
+        Resolution::Default => Vec::new(),
+        Resolution::Disabled => vec!["-vga".into(), "none".into()],
+        Resolution::Fixed { width, height } => vec![
+            "-vga".into(),
+            "none".into(),
+            "-device".into(),
+            format!("VGA,edid=on,xres={width},yres={height}"),
+        ],
+    }
+}
+
 /// Pick the QEMU `-cpu` model.
 ///
 /// An explicit user choice (`NEODOS_QEMU_CPU`) always wins. Otherwise KVM
@@ -282,7 +307,8 @@ fn qemu_test_debug_enabled() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{env_flag, select_cpu_model};
+    use super::{display_args, env_flag, select_cpu_model};
+    use crate::config::Resolution;
 
     #[test]
     fn tcg_uses_skylake() {
@@ -298,6 +324,16 @@ mod tests {
     fn explicit_override_wins() {
         assert_eq!(select_cpu_model(true, Some("qemu64")), "qemu64");
         assert_eq!(select_cpu_model(false, Some("EPYC")), "EPYC");
+    }
+
+    #[test]
+    fn display_args_map_resolution_policy() {
+        assert!(display_args(Resolution::Default).is_empty());
+        assert_eq!(display_args(Resolution::Disabled), vec!["-vga", "none"]);
+        assert_eq!(
+            display_args(Resolution::Fixed { width: 1024, height: 768 }),
+            vec!["-vga", "none", "-device", "VGA,edid=on,xres=1024,yres=768"]
+        );
     }
 
     #[test]

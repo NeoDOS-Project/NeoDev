@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.8.0 (2026-12-27)
+
+### Added
+
+- **Guest display resolution control (`[vm] resolution`, `--resolution`).**
+  `neodev run` and `neodev test` accept `WIDTHxHEIGHT` (for example
+  `1024x768`, `1280x800`, `1920x1080`), `none`/`no-gop` (disable the graphics
+  device to test serial fallback), or `default`. QEMU uses a VGA device with
+  EDID advertising the requested preferred mode; VirtualBox sets
+  `VBoxInternal2/EfiGraphicsResolution`. The same policy applies to
+  `neodev vm start|create` through `[vm] resolution`, and `neodev config`
+  prints the active value.
+
 ## v0.7.2 (2026-12-06)
 
 ### Fixed

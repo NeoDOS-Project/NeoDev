@@ -44,6 +44,7 @@ pub fn run_vm(cfg: &Config, opts: &RunOptions) -> Result<()> {
             NetMode::Tap | NetMode::Bridge => vmm::NetworkMode::Bridged,
             NetMode::None => vmm::NetworkMode::None,
         },
+        resolution: cfg.vm_resolution,
         headless: opts.headless,
         gdb: opts.gdb,
         gdb_port: 1234,

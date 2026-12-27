@@ -46,11 +46,13 @@ configuration. When `--blocks` is omitted it is derived from `--neodos-size`
 ```text
 neodev run [--storage ahci|ata|nvme|virtio] [--net user|tap|bridge|none]
            [--kvm] [--gdb] [--bdm] [--headless[=true|false]] [--serial <file>]
-           [--backend qemu|virtualbox]
+           [--resolution <WxH|none|default>] [--backend qemu|virtualbox]
 ```
 
-`--net` defaults to `[vm] network`; `--headless` defaults to
-`[virtualbox] headless` for VirtualBox and GUI for QEMU.
+`--net` defaults to `[vm] network`; `--resolution` defaults to
+`[vm] resolution`; `--headless` defaults to `[virtualbox] headless` for
+VirtualBox and GUI for QEMU. `--resolution 1024x768` asks UEFI GOP for that
+preferred mode; `--resolution none` disables the graphics device (no GOP).
 
 ## RDP / Remmina
 
@@ -77,10 +79,12 @@ useful from a headless host.
 ```text
 neodev test [--storage ahci|ata|virtio] [--kvm]
             [--iterations <N>] [--timeout <sec>] [--stall-retries <N>]
-            [--backend qemu|virtualbox]
+            [--resolution <WxH|none|default>] [--backend qemu|virtualbox]
 ```
 
-`--stall-retries` (default `0`) reruns an iteration that stalls with no serial
+`--resolution` overrides `[vm] resolution` for the headless test VM (same
+values as `neodev run --resolution`). `--stall-retries` (default `0`) reruns
+an iteration that stalls with no serial
 progress. Stalls are reported, and a run that still stalls after the retries
 fails; deterministic test failures are never retried.
 

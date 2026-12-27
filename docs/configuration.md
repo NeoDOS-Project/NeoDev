@@ -33,6 +33,7 @@ backend = "qemu"          # "qemu" or "virtualbox"
 memory = 512              # MB
 cpus = 2
 network = "user"          # "user", "bridged", "tap", or "none"
+resolution = "1280x800"   # optional: "WIDTHxHEIGHT", "none" (no GOP), or "default"
 
 [qemu]
 kvm = false
@@ -48,6 +49,21 @@ vrde_address = "0.0.0.0"
 vrde_certificate = "/etc/vrde/server.crt"   # optional: RDP TLS certificate (PEM)
 vrde_private_key = "/etc/vrde/server.key"   # optional: RDP TLS private key (PEM)
 ```
+
+### Guest display resolution
+
+`[vm] resolution` (or `--resolution` on `neodev run` and `neodev test`) selects
+the UEFI GOP display mode used by the guest:
+
+| Value | Behavior |
+|-------|----------|
+| `WIDTHxHEIGHT` (for example `1024x768`, `1920x1080`) | QEMU attaches a VGA device with EDID advertising that preferred mode; VirtualBox sets `VBoxInternal2/EfiGraphicsResolution`. The bootloader logo and console render at that resolution. |
+| `none` / `off` / `no-gop` | Removes the graphics device (`-vga none` on QEMU; `--graphicscontroller none` on VirtualBox) so the firmware exposes no GOP. Useful for testing the serial/no-GOP fallback. |
+| `default` / `auto` | Leaves the backend's default display mode untouched. |
+
+Width and height must be between 1 and 16384. `--resolution` overrides the
+config value for that invocation. `neodev vm start|create` uses the configured
+`[vm] resolution` as well.
 
 ### QEMU CPU model
 

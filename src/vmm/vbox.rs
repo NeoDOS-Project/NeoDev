@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{Config, Resolution};
 use crate::vmm::{HypervisorBackend, NetworkMode, VmConfig, VmInstance, VmStatus};
 use anyhow::{Context, Result};
 use colored::*;
@@ -100,6 +100,7 @@ impl HypervisorBackend for VirtualBoxBackend {
         // Point the guest COM1 at this session's serial log so the harness can
         // read the boot/tests. Without this, headless tests write to whatever
         // log the previous `run` configured and the reader sees nothing.
+        configure_display_resolution(name, vmcfg.resolution)?;
         configure_serial(name, vmcfg)?;
         let output = Command::new("VBoxManage").args(["startvm", name, "--type", "headless"]).output().context("Failed to start VM headless")?;
         if !output.status.success() { anyhow::bail!("Failed to start VM headless: {}", String::from_utf8_lossy(&output.stderr)); }
@@ -486,6 +487,7 @@ fn modify_vm(cfg: &Config, name: &str, vmcfg: &VmConfig) -> Result<()> {
     Command::new("VBoxManage").args(["modifyvm", name, "--cpus", &vmcfg.cpus.to_string()]).status()?;
     if vmcfg.efi { Command::new("VBoxManage").args(["modifyvm", name, "--firmware", "efi"]).status()?; }
     Command::new("VBoxManage").args(["modifyvm", name, "--chipset", "ich9"]).status()?;
+    configure_display_resolution(name, vmcfg.resolution)?;
 
     configure_serial(name, vmcfg)?;
 
@@ -549,6 +551,57 @@ fn ensure_bridged_driver() -> Result<()> {
          which is not loaded.\n  On the VM host run:\n    sudo modprobe vboxnetflt\n    \
          echo vboxnetflt | sudo tee /etc/modules-load.d/virtualbox-bridged.conf"
     )
+}
+
+/// Apply the VirtualBox UEFI GOP resolution policy.
+///
+/// VirtualBox's EFI firmware reads the preferred mode from the
+/// `VBoxInternal2/EfiGraphicsResolution` extradata (`WIDTHxHEIGHT`). `Default`
+/// clears it; `Disabled` uses the `none` graphics controller so the firmware
+/// exposes no GOP (serial fallback path); `Fixed` restores the VGA controller
+/// and sets the requested mode.
+fn configure_display_resolution(name: &str, resolution: Resolution) -> Result<()> {
+    match resolution {
+        Resolution::Default => {
+            Command::new("VBoxManage")
+                .args(["modifyvm", name, "--graphicscontroller", "vboxvga"])
+                .status()
+                .context("Failed to restore VirtualBox graphics controller")?;
+            // No value deletes an existing extradata key; ignore absence.
+            let _ = Command::new("VBoxManage")
+                .args(["setextradata", name, "VBoxInternal2/EfiGraphicsResolution"])
+                .status();
+        }
+        Resolution::Disabled => {
+            let status = Command::new("VBoxManage")
+                .args(["modifyvm", name, "--graphicscontroller", "none"])
+                .status()
+                .context("Failed to disable VirtualBox graphics controller")?;
+            if !status.success() {
+                anyhow::bail!("Failed to disable graphics controller on VM '{}'", name);
+            }
+            println!("  Display:       disabled (no GOP)");
+        }
+        Resolution::Fixed { width, height } => {
+            let status = Command::new("VBoxManage")
+                .args(["modifyvm", name, "--graphicscontroller", "vboxvga"])
+                .status()
+                .context("Failed to configure VirtualBox graphics controller")?;
+            if !status.success() {
+                anyhow::bail!("Failed to configure graphics controller on VM '{}'", name);
+            }
+            let mode = format!("{width}x{height}");
+            let status = Command::new("VBoxManage")
+                .args(["setextradata", name, "VBoxInternal2/EfiGraphicsResolution", &mode])
+                .status()
+                .context("Failed to set VirtualBox UEFI graphics resolution")?;
+            if !status.success() {
+                anyhow::bail!("Failed to set UEFI graphics resolution {} on VM '{}'", mode, name);
+            }
+            println!("  Display:       {} (UEFI GOP)", mode);
+        }
+    }
+    Ok(())
 }
 
 /// Point the guest COM1 at `vmcfg.serial_file` (or `vbox_serial.log` in the
@@ -767,6 +820,7 @@ mod tests {
             disk_vdi: dir.join("missing.vdi"),
             serial_file: None,
             network: NetworkMode::None,
+            resolution: Resolution::Default,
             headless: true,
             gdb: false,
             gdb_port: 1234,

@@ -122,6 +122,7 @@ fn run_single_test(cfg: &Config, opts: &TestOptions) -> Result<TestResult> {
         name: "NeoDOS".into(), memory_mb: cfg.vm_memory_mb, cpus: cfg.vm_cpus,
         efi: true, disk_image: disk_image.clone(), disk_vdi: cfg.neodos_root.join("disk_image.vdi"),
         serial_file: Some(serial_path), network: vmm::NetworkMode::User,
+        resolution: cfg.vm_resolution,
         headless: true, gdb: false, gdb_port: 1234, storage_mode: opts.storage,
         extra_disks: Vec::new(),
     };
@@ -465,6 +466,7 @@ pub fn run_dhcp_test(cfg: &Config, disc: &Discovery, backend: &str, timeout_secs
             name: "NeoDOS".into(), memory_mb: cfg.vm_memory_mb, cpus: cfg.vm_cpus,
             efi: true, disk_image: disk_image.clone(), disk_vdi: cfg.neodos_root.join("disk_image.vdi"),
             serial_file: Some(serial_path), network: NetworkMode::Bridged,
+            resolution: cfg.vm_resolution,
             headless: true, gdb: false, gdb_port: 1234, storage_mode: StorageMode::Ahci,
             extra_disks: Vec::new(),
         };
@@ -512,6 +514,7 @@ pub fn run_dhcp_test_qemu(cfg: &Config, disc: &Discovery, timeout_secs: u64) -> 
             name: "NeoDOS".into(), memory_mb: cfg.vm_memory_mb, cpus: cfg.vm_cpus,
             efi: true, disk_image: disk_image.clone(), disk_vdi: cfg.neodos_root.join("disk_image.vdi"),
             serial_file: Some(serial_path), network: NetworkMode::User,
+            resolution: cfg.vm_resolution,
             headless: true, gdb: false, gdb_port: 1234, storage_mode: StorageMode::Ahci,
             extra_disks: Vec::new(),
         };

@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{Config, Resolution};
 use anyhow::Result;
 use colored::*;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,8 @@ pub struct VmConfig {
     pub disk_vdi: PathBuf,
     pub serial_file: Option<PathBuf>,
     pub network: NetworkMode,
+    /// Guest display resolution / GOP policy selected for this run.
+    pub resolution: Resolution,
     pub headless: bool,
     pub gdb: bool,
     pub gdb_port: u16,
@@ -103,7 +105,7 @@ pub fn vmcfg_from_config_net(cfg: &Config, net_override: Option<&str>) -> VmConf
         efi: true, disk_image: cfg.neodos_root.join("disk_image.img"),
         disk_vdi: cfg.neodos_root.join("disk_image.vdi"),
         serial_file: Some(cfg.neodos_root.join("vbox_serial.log")),
-        network, headless: false, gdb: false, gdb_port: 1234,
+        network, resolution: cfg.vm_resolution, headless: false, gdb: false, gdb_port: 1234,
         storage_mode: StorageMode::Ahci,
         extra_disks: Vec::new(),
     }
