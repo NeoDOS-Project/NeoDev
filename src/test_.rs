@@ -5,6 +5,7 @@ use crate::vmm;
 use crate::vmm::{NetworkMode, StorageMode, VmConfig};
 use anyhow::Result;
 use colored::*;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -36,6 +37,7 @@ pub struct TestOptions {
     pub strict: bool,
 }
 
+#[derive(Debug, Clone)]
 pub struct TestResult {
     pub kernel_tests_passed: bool,
     pub kernel_count: Option<u32>,
@@ -43,6 +45,8 @@ pub struct TestResult {
     pub kernel_failed_tests: Vec<String>,
     pub command_tests_passed: bool,
     pub shell_tests_passed: bool,
+    /// Actual guest panic lines only. Stall/timeout/strict findings live in
+    /// their dedicated structured fields below.
     pub panics: Vec<String>,
     pub probe_failures: Vec<String>,
     pub missing_probes: Vec<String>,
@@ -52,12 +56,15 @@ pub struct TestResult {
     pub unexpected_exit: Option<String>,
     pub timed_out: bool,
     pub stalled: bool,
+    pub cleanup_failure: Option<String>,
+    pub strict_violation: Option<String>,
     pub retried: bool,
     pub log_path: String,
 }
 
 impl TestResult {
-    /// Single source of truth for CLI exit status and `OVERALL:` output.
+    /// Single source of truth for an attempt/iteration verdict. Every failure
+    /// category must be clean; any cleanup or strict-mode violation fails.
     pub fn is_success(&self) -> bool {
         self.kernel_tests_passed
             && self.command_tests_passed
@@ -68,10 +75,104 @@ impl TestResult {
             && self.unexpected_exit.is_none()
             && !self.timed_out
             && !self.stalled
+            && self.cleanup_failure.is_none()
+            && self.strict_violation.is_none()
+    }
+
+    /// Structured failure categories, kept separate from panic text so callers
+    /// can distinguish emulator stalls/timeouts from guest assertions.
+    pub fn failure_categories(&self) -> Vec<&'static str> {
+        let mut categories = Vec::new();
+        if self.unexpected_exit.is_some() {
+            categories.push("unexpected_exit");
+        }
+        if self.timed_out {
+            categories.push("timed_out");
+        }
+        if self.stalled {
+            categories.push("stalled");
+        }
+        if self.cleanup_failure.is_some() {
+            categories.push("cleanup_failure");
+        }
+        if self.strict_violation.is_some() {
+            categories.push("strict_violation");
+        }
+        if !self.panics.is_empty() {
+            categories.push("panics");
+        }
+        if !self.kernel_tests_passed {
+            if !self.kernel_failed_tests.is_empty()
+                || self.kernel_failed_count.unwrap_or(0) > 0
+            {
+                categories.push("kernel_assertion");
+            } else if self.unexpected_exit.is_none()
+                && !self.timed_out
+                && !self.stalled
+                && self.cleanup_failure.is_none()
+            {
+                categories.push("kernel_incomplete");
+            }
+        }
+        if (!self.command_tests_passed || !self.shell_tests_passed)
+            && self.unexpected_exit.is_none()
+            && !self.timed_out
+            && !self.stalled
+        {
+            categories.push("suite_failure");
+        }
+        if (!self.probe_failures.is_empty() || !self.missing_probes.is_empty())
+            && self.unexpected_exit.is_none()
+            && !self.timed_out
+            && !self.stalled
+        {
+            categories.push("probe_failure");
+        }
+        categories
     }
 }
 
-pub fn run_tests(cfg: &Config, disc: &Discovery, opts: &TestOptions) -> Result<TestResult> {
+/// One concrete VM attempt, kept even when a later retry succeeds so failed
+/// diagnostics and serial logs are never discarded.
+#[derive(Debug, Clone)]
+pub struct AttemptResult {
+    pub iteration: u32,
+    /// 1-based attempt number within its iteration.
+    pub attempt: u32,
+    pub result: TestResult,
+    pub elapsed: Duration,
+}
+
+/// Aggregated verdict for the whole `neodev test` invocation.
+#[derive(Debug, Clone)]
+pub struct CampaignResult {
+    /// Every attempt in chronological order, including failed retries.
+    pub attempts: Vec<AttemptResult>,
+    /// Final attempt result for each iteration, with strict violations applied.
+    pub iterations: Vec<TestResult>,
+    pub strict: bool,
+    pub elapsed: Duration,
+}
+
+impl CampaignResult {
+    /// Authoritative campaign verdict; `cmd_test` and the final output consult
+    /// only this. Any failed iteration, cleanup failure or strict violation
+    /// fails the whole campaign.
+    pub fn is_success(&self) -> bool {
+        !self.iterations.is_empty()
+            && self.iterations.iter().all(TestResult::is_success)
+            && self
+                .attempts
+                .iter()
+                .all(|a| a.result.cleanup_failure.is_none())
+    }
+
+    pub fn total_retries(&self) -> usize {
+        self.attempts.iter().filter(|a| a.attempt > 1).count()
+    }
+}
+
+pub fn run_tests(cfg: &Config, disc: &Discovery, opts: &TestOptions) -> Result<CampaignResult> {
     if opts.iterations == 0 {
         anyhow::bail!("iterations must be >= 1");
     }
@@ -82,68 +183,111 @@ pub fn run_tests(cfg: &Config, disc: &Discovery, opts: &TestOptions) -> Result<T
     }
     println!();
 
-    let mut last_result: Option<TestResult> = None;
+    let mut stdout = std::io::stdout();
+    run_campaign_with_writer(opts, |iter, attempt| {
+        if opts.fresh_disk {
+            refresh_disk_image(cfg, disc)?;
+        }
+        run_single_test(cfg, opts, iter, attempt)
+    }, &mut stdout)
+}
+
+fn write_line(out: &mut dyn std::io::Write, line: &str) {
+    let _ = writeln!(out, "{line}");
+}
+
+/// Run all iterations/retries, retaining every attempt and printing only
+/// per-attempt detail plus one authoritative final `OVERALL:` line.
+fn run_campaign_with_writer<F>(
+    opts: &TestOptions,
+    mut run_attempt: F,
+    out: &mut dyn std::io::Write,
+) -> Result<CampaignResult>
+where
+    F: FnMut(u32, u32) -> Result<AttemptResult>,
+{
+    if opts.iterations == 0 {
+        anyhow::bail!("iterations must be >= 1");
+    }
+    let campaign_start = Instant::now();
+    let mut attempts: Vec<AttemptResult> = Vec::new();
+    let mut iterations: Vec<TestResult> = Vec::new();
+
     for iter in 1..=opts.iterations {
         if opts.iterations > 1 {
-            println!("{} Iteration {}/{}", "[*]".bold().cyan(), iter, opts.iterations);
-        }
-        let mut retry = 0u32;
-        loop {
-            if opts.fresh_disk {
-                refresh_disk_image(cfg, disc)?;
-            }
-            let mut result = run_single_test(cfg, opts)?;
-            if retry < opts.stall_retries && is_stall(&result) {
-                retry += 1;
-                println!(
-                    "{} Iteration {} attempt {} stalled; retry {}/{} (log {})",
-                    "[!]".bold().yellow(),
+            write_line(
+                out,
+                &format!(
+                    "{} Iteration {}/{}",
+                    "[*]".bold().cyan(),
                     iter,
-                    retry,
-                    retry,
-                    opts.stall_retries,
-                    result.log_path
+                    opts.iterations
+                ),
+            );
+        }
+        let mut attempt_no = 0u32;
+        loop {
+            attempt_no += 1;
+            let attempt = run_attempt(iter, attempt_no)?;
+            write_line(out, &render_attempt_result(&attempt));
+            attempts.push(attempt.clone());
+
+            let retries_used = attempt_no - 1;
+            if is_stall(&attempt.result) && retries_used < opts.stall_retries {
+                write_line(
+                    out,
+                    &format!(
+                        "{} Iteration {} attempt {} stalled; retry {}/{} (log {})",
+                        "[!]".bold().yellow(),
+                        iter,
+                        attempt_no,
+                        retries_used + 1,
+                        opts.stall_retries,
+                        attempt.result.log_path
+                    ),
                 );
                 continue;
             }
-            if retry > 0 {
-                result.retried = true;
+
+            let mut final_result = attempt.result.clone();
+            if attempt_no > 1 {
+                final_result.retried = true;
                 if opts.strict {
-                    result.panics.push(format!(
-                        "STRICT: attempt succeeded only after {} retr{}",
-                        retry,
-                        if retry == 1 { "y" } else { "ies" }
+                    final_result.strict_violation = Some(format!(
+                        "strict mode: iteration required {} retr{} after stall",
+                        retries_used,
+                        if retries_used == 1 { "y" } else { "ies" }
                     ));
                 }
             }
-            if iter < opts.iterations { println!(); }
-            // Any failed iteration fails the whole invocation; never return only
-            // the last iteration's PASS while an earlier one failed.
-            if !result.is_success() || iter == opts.iterations {
-                return Ok(result);
-            }
-            last_result = Some(result);
+            iterations.push(final_result);
             break;
         }
     }
-    match last_result {
-        Some(r) => Ok(r),
-        None => anyhow::bail!("test runner did not execute any iteration"),
-    }
+
+    let elapsed = campaign_start.elapsed();
+    let campaign = CampaignResult {
+        attempts,
+        iterations,
+        strict: opts.strict,
+        elapsed,
+    };
+    write_line(out, &render_campaign_result(&campaign));
+    Ok(campaign)
 }
 
 /// A stall (no serial progress) is an emulator-timing artefact, not a test
-/// assertion: retrying a fresh boot is safe. Any other failure is returned to
-/// the caller unchanged.
+/// assertion: retrying a fresh boot is safe only when nothing else failed.
 fn is_stall(result: &TestResult) -> bool {
-    let has_stall = result.stalled || result.panics.iter().any(|p| p.starts_with("STALL:"));
-    has_stall
+    result.stalled
         && result.unexpected_exit.is_none()
         && !result.timed_out
+        && result.cleanup_failure.is_none()
+        && result.strict_violation.is_none()
+        && result.panics.is_empty()
         && result.kernel_failed_tests.is_empty()
+        && result.kernel_failed_count.unwrap_or(0) == 0
         && result.probe_failures.is_empty()
-        && result.missing_probes.is_empty()
-        && result.panics.iter().all(|p| p.starts_with("STALL:"))
 }
 
 /// Rebuild the boot disk from the current build artifacts, with the test hive
@@ -173,11 +317,10 @@ fn refresh_disk_image(cfg: &Config, disc: &Discovery) -> Result<()> {
     })();
     // Always restore the pristine hive, including when generation/build fails.
     let restore = image::restore_hive(cfg);
-    result?;
-    restore
+    merge_with_restore(result, restore)
 }
 
-fn run_single_test(cfg: &Config, opts: &TestOptions) -> Result<TestResult> {
+fn run_single_test(cfg: &Config, opts: &TestOptions, iteration: u32, attempt: u32) -> Result<AttemptResult> {
     let start = Instant::now();
 
     let disk_image = cfg.neodos_root.join("disk_image.img");
@@ -208,15 +351,42 @@ fn run_single_test(cfg: &Config, opts: &TestOptions) -> Result<TestResult> {
         ))?;
 
     std::thread::sleep(Duration::from_secs(3));
-    let mut result = wait_for_test_completion(&mut instance, opts.timeout, &serial_path)?;
-    result.log_path = serial_path.display().to_string();
-    if let Err(e) = instance.kill() {
-        eprintln!("  {} Failed to stop VM after test: {}", "[!]".bold().yellow(), e);
-    }
+    let wait_result = wait_for_test_completion(instance.as_mut(), opts.timeout, &serial_path);
+    let result = finish_attempt_after_wait(instance.as_mut(), wait_result, &serial_path)?;
+    Ok(AttemptResult {
+        iteration,
+        attempt,
+        result,
+        elapsed: start.elapsed(),
+    })
+}
 
-    println!();
-    print_test_result(&result, start.elapsed());
-    Ok(result)
+/// Always stop the VM after a started run, including when waiting failed. A
+/// kill failure is recorded as a cleanup failure and can never be success.
+fn finish_attempt_after_wait(
+    instance: &mut dyn vmm::VmInstance,
+    wait_result: Result<TestResult>,
+    serial_path: &Path,
+) -> Result<TestResult> {
+    let kill_result = instance.kill();
+    let log_path = serial_path.display().to_string();
+    match (wait_result, kill_result) {
+        (Ok(mut result), Ok(())) => {
+            result.log_path = log_path;
+            Ok(result)
+        }
+        (Ok(mut result), Err(kill_err)) => {
+            result.log_path = log_path;
+            result.cleanup_failure = Some(format!(
+                "failed to stop VM after test: {kill_err:#}"
+            ));
+            Ok(result)
+        }
+        (Err(wait_err), Ok(())) => Err(wait_err),
+        (Err(wait_err), Err(kill_err)) => Err(wait_err.context(format!(
+            "also failed to stop VM after test error: {kill_err:#}"
+        ))),
+    }
 }
 
 /// Abort a boot that stops producing serial output (hung scheduler/probe).
@@ -238,7 +408,7 @@ fn meaningful_lines(lines: &[String]) -> usize {
 }
 
 fn wait_for_test_completion(
-    instance: &mut Box<dyn vmm::VmInstance>,
+    instance: &mut dyn vmm::VmInstance,
     timeout_secs: u64,
     serial_path: &Path,
 ) -> Result<TestResult> {
@@ -261,7 +431,7 @@ fn wait_for_test_completion(
             unexpected_exit = Some(format!("VM exited unexpectedly before test completion ({})", exit));
             break;
         }
-        append_serial(&mut pending, &mut output_lines, &mut last_serial_len, serial_path);
+        append_serial(&mut pending, &mut output_lines, &mut last_serial_len, serial_path)?;
         let meaningful = meaningful_lines(&output_lines);
         if meaningful > last_meaningful {
             last_meaningful = meaningful;
@@ -289,18 +459,15 @@ fn wait_for_test_completion(
                     timed_out = true;
                     break 'outer;
                 }
-                match instance.wait_timeout(Duration::from_millis(100))? {
-                    Some(exit) => {
-                        flush_pending(&mut pending, &mut output_lines);
-                        unexpected_exit = Some(format!(
-                            "VM exited unexpectedly while waiting for userland tests ({})", exit
-                        ));
-                        break 'outer;
-                    }
-                    None => {}
+                if let Some(exit) = instance.wait_timeout(Duration::from_millis(100))? {
+                    flush_pending(&mut pending, &mut output_lines);
+                    unexpected_exit = Some(format!(
+                        "VM exited unexpectedly while waiting for userland tests ({})", exit
+                    ));
+                    break 'outer;
                 }
                 std::thread::sleep(Duration::from_millis(300));
-                append_serial(&mut pending, &mut output_lines, &mut last_serial_len, serial_path);
+                append_serial(&mut pending, &mut output_lines, &mut last_serial_len, serial_path)?;
                 let meaningful = meaningful_lines(&output_lines);
                 if meaningful > last_meaningful {
                     last_meaningful = meaningful;
@@ -324,17 +491,7 @@ fn wait_for_test_completion(
     result.unexpected_exit = unexpected_exit;
     result.stalled = stalled;
     result.timed_out = timed_out && !finished;
-    if stalled {
-        result.panics.push(format!(
-            "STALL: no serial progress for {}s (hung after the last line)",
-            stall.as_secs()
-        ));
-    }
-    if result.timed_out && !stalled {
-        result.panics.push(format!(
-            "TIMEOUT: test session did not complete within {}s", timeout_secs
-        ));
-    }
+    // Stall/timeout are structured flags, never synthetic panic entries.
     Ok(result)
 }
 
@@ -501,19 +658,24 @@ fn userland_suites_finished(output_lines: &[String]) -> bool {
 /// Append the serial bytes read since `offset` to `output_lines`, keeping a
 /// partial last line in `pending`. Reading in 300 ms chunks used to split
 /// markers (and the kernel summary) across two `output_lines` entries.
-fn append_serial(pending: &mut String, output_lines: &mut Vec<String>, offset: &mut u64, path: &Path) {
-    if let Ok((data, new_offset)) = read_serial_since(path, *offset) {
-        *offset = new_offset;
-        pending.push_str(&data);
-        while let Some(pos) = pending.find('\n') {
-            let raw: String = pending.drain(..=pos).collect();
-            let clean = strip_ansi(raw.trim_end_matches(['\r', '\n']));
-            if !clean.is_empty() {
-                output_lines.push(clean.clone());
-                print_serial_line(&clean, "");
-            }
+fn append_serial(
+    pending: &mut String,
+    output_lines: &mut Vec<String>,
+    offset: &mut u64,
+    path: &Path,
+) -> Result<()> {
+    let (data, new_offset) = read_serial_since(path, *offset)?;
+    *offset = new_offset;
+    pending.push_str(&data);
+    while let Some(pos) = pending.find('\n') {
+        let raw: String = pending.drain(..=pos).collect();
+        let clean = strip_ansi(raw.trim_end_matches(['\r', '\n']));
+        if !clean.is_empty() {
+            output_lines.push(clean.clone());
+            print_serial_line(&clean, "");
         }
     }
+    Ok(())
 }
 
 fn flush_pending(pending: &mut String, output_lines: &mut Vec<String>) {
@@ -619,7 +781,7 @@ fn analyze_results(lines: &[String]) -> Result<TestResult> {
         if let Some(rest) = clean.strip_prefix('[') {
             if let Some((_tag, body)) = rest.split_once(']') {
                 let body = body.trim_start();
-                if body.starts_with("FAIL")
+                let looks_failed = body.starts_with("FAIL")
                     || body.contains(" FAIL")
                     || body.contains("FAILED")
                     || body.starts_with("test not found or failed:")
@@ -630,14 +792,13 @@ fn analyze_results(lines: &[String]) -> Result<TestResult> {
                     || body.starts_with("spawn FAILED")
                     || body.starts_with("splash fallback dismiss FAILED")
                     || body.contains("stop unconfirmed")
-                    || body.contains("stop still unconfirmed")
+                    || body.contains("stop still unconfirmed");
+                if looks_failed
+                    && !body.starts_with("SKIP")
+                    && !body.to_ascii_lowercase().contains("skipped")
+                    && !body.starts_with("PASS")
                 {
-                    if !body.starts_with("SKIP")
-                        && !body.to_ascii_lowercase().contains("skipped")
-                        && !body.starts_with("PASS")
-                    {
-                        failed = true;
-                    }
+                    failed = true;
                 }
             }
         }
@@ -682,66 +843,212 @@ fn analyze_results(lines: &[String]) -> Result<TestResult> {
         unexpected_exit: None,
         timed_out: false,
         stalled: false,
+        cleanup_failure: None,
+        strict_violation: None,
         retried: false,
         log_path: String::new(),
     })
 }
 
-fn print_test_result(result: &TestResult, elapsed: Duration) {
-    println!("{}", "=".repeat(60));
-    println!("{}", "TEST RESULTS".bold());
-    println!("{}", "=".repeat(60));
+fn render_attempt_result(attempt: &AttemptResult) -> String {
+    let result = &attempt.result;
+    let mut out = String::new();
+    let _ = writeln!(&mut out, "{}", "-".repeat(72));
+    let _ = writeln!(
+        &mut out,
+        "Attempt result: iteration {}, attempt {}",
+        attempt.iteration, attempt.attempt
+    );
     if result.kernel_tests_passed {
-        if let Some(count) = result.kernel_count { println!("  {} Kernel tests: {} passed", "[PASS]".bold().green(), count); }
-        else { println!("  {} Kernel tests passed", "[PASS]".bold().green()); }
+        if let Some(count) = result.kernel_count {
+            let _ = writeln!(&mut out, "  {} Kernel tests: {} passed", "[PASS]".bold().green(), count);
+        } else {
+            let _ = writeln!(&mut out, "  {} Kernel tests passed", "[PASS]".bold().green());
+        }
     } else {
         if let (Some(passed), Some(failed)) = (result.kernel_count, result.kernel_failed_count) {
-            println!("  {} Kernel tests: {} passed, {} failed", "[FAIL]".bold().red(), passed, failed);
+            let _ = writeln!(
+                &mut out,
+                "  {} Kernel tests: {} passed, {} failed",
+                "[FAIL]".bold().red(),
+                passed,
+                failed
+            );
         } else {
-            println!("  {} Kernel tests FAILED", "[FAIL]".bold().red());
+            let _ = writeln!(&mut out, "  {} Kernel tests FAILED", "[FAIL]".bold().red());
         }
-        for test in &result.kernel_failed_tests { println!("    FAIL: {}", test); }
+        for test in &result.kernel_failed_tests {
+            let _ = writeln!(&mut out, "    FAIL: {}", test);
+        }
     }
-    if result.command_tests_passed { println!("  {} Command tests passed", "[PASS]".bold().green()); }
-    else { println!("  {} Command tests FAILED or not run", "[INFO]".bold().yellow()); }
-    if result.shell_tests_passed { println!("  {} Shell tests passed", "[PASS]".bold().green()); }
-    else { println!("  {} Shell tests FAILED or not run", "[INFO]".bold().yellow()); }
+    if result.command_tests_passed {
+        let _ = writeln!(&mut out, "  {} Command tests passed", "[PASS]".bold().green());
+    } else {
+        let _ = writeln!(&mut out, "  {} Command tests FAILED or not run", "[INFO]".bold().yellow());
+    }
+    if result.shell_tests_passed {
+        let _ = writeln!(&mut out, "  {} Shell tests passed", "[PASS]".bold().green());
+    } else {
+        let _ = writeln!(&mut out, "  {} Shell tests FAILED or not run", "[INFO]".bold().yellow());
+    }
     if let Some(ref exit) = result.unexpected_exit {
-        println!(); println!("  {} Unexpected VM exit: {}", "[!]".bold().red(), exit);
+        let _ = writeln!(&mut out, "  {} Unexpected VM exit: {}", "[!]".bold().red(), exit);
     }
     if result.timed_out {
-        println!(); println!("  {} Test run TIMED OUT", "[!]".bold().red());
+        let _ = writeln!(&mut out, "  {} Test run TIMED OUT", "[!]".bold().red());
     }
     if result.stalled {
-        println!(); println!("  {} Test run STALLED (retryable in non-strict mode)", "[!]".bold().yellow());
+        let _ = writeln!(
+            &mut out,
+            "  {} Test run STALLED (retryable only when it is the sole failure)",
+            "[!]".bold().yellow()
+        );
     }
-    if result.retried {
-        println!("  {} Succeeded after retry (strict mode fails this)", "[!]".bold().yellow());
+    if let Some(ref cleanup) = result.cleanup_failure {
+        let _ = writeln!(&mut out, "  {} Cleanup failure: {}", "[!]".bold().red(), cleanup);
+    }
+    if let Some(ref violation) = result.strict_violation {
+        let _ = writeln!(&mut out, "  {} Strict violation: {}", "[!]".bold().red(), violation);
+    }
+    if result.retried && result.is_success() && result.strict_violation.is_none() {
+        let _ = writeln!(
+            &mut out,
+            "  {} Passed after retry (non-strict mode)",
+            "[!]".bold().yellow()
+        );
     }
     if !result.log_path.is_empty() {
-        println!("  Serial log: {}", result.log_path);
+        let _ = writeln!(&mut out, "  Serial log: {}", result.log_path);
     }
     if !result.panics.is_empty() {
-        println!(); println!("  {} Panics/errors detected:", "[!]".bold().red());
-        for p in &result.panics { println!("    {}", p); }
+        let _ = writeln!(&mut out, "  {} Panics detected:", "[!]".bold().red());
+        for p in &result.panics {
+            let _ = writeln!(&mut out, "    {}", p);
+        }
     }
     if !result.probe_failures.is_empty() {
-        println!(); println!("  {} Guest probe failures:", "[!]".bold().red());
-        for p in &result.probe_failures { println!("    {}", p); }
+        let _ = writeln!(&mut out, "  {} Guest probe failures:", "[!]".bold().red());
+        for p in &result.probe_failures {
+            let _ = writeln!(&mut out, "    {}", p);
+        }
     }
     if !result.missing_probes.is_empty() {
-        println!(); println!("  {} Missing required probes:", "[!]".bold().red());
-        for p in &result.missing_probes { println!("    {}", p); }
+        let _ = writeln!(&mut out, "  {} Missing required probes:", "[!]".bold().red());
+        for p in &result.missing_probes {
+            let _ = writeln!(&mut out, "    {}", p);
+        }
     }
     if !result.skipped_probes.is_empty() {
-        println!(); println!("  {} Skipped optional probes:", "[*]".bold().yellow());
-        for p in &result.skipped_probes { println!("    {}", p); }
+        let _ = writeln!(&mut out, "  {} Skipped optional probes:", "[*]".bold().yellow());
+        for p in &result.skipped_probes {
+            let _ = writeln!(&mut out, "    {}", p);
+        }
     }
-    println!();
-    let overall_ok = result.is_success();
-    if overall_ok { println!("{} OVERALL: PASSED", "[✓]".bold().green()); }
-    else { println!("{} OVERALL: FAILED", "[✗]".bold().red()); }
-    println!("  Duration: {:.1}s", elapsed.as_secs_f64());
+    let status = if result.is_success() { "PASSED" } else { "FAILED" };
+    let _ = writeln!(
+        &mut out,
+        "  Attempt status: {}  Duration: {:.1}s",
+        status,
+        attempt.elapsed.as_secs_f64()
+    );
+    out
+}
+
+fn render_campaign_result(campaign: &CampaignResult) -> String {
+    let mut out = String::new();
+    let _ = writeln!(&mut out, "{}", "=".repeat(72));
+    let _ = writeln!(&mut out, "{}", "CAMPAIGN RESULT".bold());
+    let _ = writeln!(&mut out, "{}", "=".repeat(72));
+    let _ = writeln!(
+        &mut out,
+        "  Iterations: {}  Attempts: {}  Retries: {}{}",
+        campaign.iterations.len(),
+        campaign.attempts.len(),
+        campaign.total_retries(),
+        if campaign.strict { "  Mode: strict" } else { "" }
+    );
+    for (idx, result) in campaign.iterations.iter().enumerate() {
+        let status = if result.is_success() { "PASSED" } else { "FAILED" };
+        let _ = writeln!(&mut out, "  Iteration {}: {}", idx + 1, status);
+        if let Some(ref exit) = result.unexpected_exit {
+            let _ = writeln!(&mut out, "    Unexpected VM exit: {}", exit);
+        }
+        if result.timed_out {
+            let _ = writeln!(&mut out, "    Timed out: true");
+        }
+        if result.stalled {
+            let _ = writeln!(&mut out, "    Stalled: true");
+        }
+        if let Some(ref cleanup) = result.cleanup_failure {
+            let _ = writeln!(&mut out, "    Cleanup failure: {}", cleanup);
+        }
+        if let Some(ref violation) = result.strict_violation {
+            let _ = writeln!(&mut out, "    Strict violation: {}", violation);
+        }
+        let categories = result.failure_categories();
+        if !categories.is_empty() {
+            let _ = writeln!(&mut out, "    Failure categories: {}", categories.join(", "));
+        }
+        if result.retried && result.is_success() && !campaign.strict {
+            let _ = writeln!(&mut out, "    Passed after retry (non-strict mode)");
+        }
+    }
+    let failed_attempts: Vec<&AttemptResult> = campaign
+        .attempts
+        .iter()
+        .filter(|a| !a.result.is_success())
+        .collect();
+    if !failed_attempts.is_empty() {
+        let _ = writeln!(&mut out, "  Failed attempt diagnostics retained:");
+        for attempt in failed_attempts {
+            let result = &attempt.result;
+            let categories = result.failure_categories();
+            let _ = writeln!(
+                &mut out,
+                "    Iteration {}, attempt {}: FAILED (log: {}){}",
+                attempt.iteration,
+                attempt.attempt,
+                result.log_path,
+                if categories.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", categories.join(", "))
+                }
+            );
+            if let Some(ref exit) = result.unexpected_exit {
+                let _ = writeln!(&mut out, "      unexpected exit: {}", exit);
+            }
+            if result.timed_out {
+                let _ = writeln!(&mut out, "      timed out");
+            }
+            if result.stalled {
+                let _ = writeln!(&mut out, "      stalled");
+            }
+            if let Some(ref cleanup) = result.cleanup_failure {
+                let _ = writeln!(&mut out, "      cleanup failure: {}", cleanup);
+            }
+            for p in &result.panics {
+                let _ = writeln!(&mut out, "      panic: {}", p);
+            }
+            for p in &result.probe_failures {
+                let _ = writeln!(&mut out, "      probe failure: {}", p);
+            }
+            for p in &result.missing_probes {
+                let _ = writeln!(&mut out, "      missing probe: {}", p);
+            }
+            for t in &result.kernel_failed_tests {
+                let _ = writeln!(&mut out, "      kernel failed: {}", t);
+            }
+        }
+    }
+    let overall = if campaign.is_success() { "PASSED" } else { "FAILED" };
+    if campaign.is_success() {
+        let _ = writeln!(&mut out, "{}", format!("  OVERALL: {}", overall).bold().green());
+    } else {
+        let _ = writeln!(&mut out, "{}", format!("  OVERALL: {}", overall).bold().red());
+    }
+    let _ = writeln!(&mut out, "  Total duration: {:.1}s", campaign.elapsed.as_secs_f64());
+    out
 }
 
 // DHCP Integration Test
@@ -785,13 +1092,24 @@ pub fn run_dhcp_test(cfg: &Config, disc: &Discovery, backend: &str, timeout_secs
         let backend_ref: &dyn vmm::HypervisorBackend = vbox_backend.as_ref();
         let mut instance = backend_ref.start_headless(cfg, &vmcfg)?;
 
-        let result = wait_for_dhcp_result(&mut instance, timeout_secs, &start, &serial_path);
-        let _ = instance.kill();
-        result
+        run_dhcp_attempt(instance.as_mut(), timeout_secs, &start, &serial_path)
     })();
     // Always restore the real hive, even if the image build or VM start failed.
     let restore = image::restore_hive(cfg);
-    result.and(restore.map_err(Into::into))
+    merge_with_restore(result, restore)
+}
+
+/// Preserve both the test error and a hive-restore error: a failed cleanup must
+/// never be hidden by an earlier failure (and vice versa).
+fn merge_with_restore(result: Result<()>, restore: Result<()>) -> Result<()> {
+    match (result, restore) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(restore_err)) => Err(restore_err),
+        (Err(test_err), Ok(())) => Err(test_err),
+        (Err(test_err), Err(restore_err)) => Err(test_err.context(format!(
+            "also failed to restore the system hive: {restore_err:#}"
+        ))),
+    }
 }
 
 pub fn run_dhcp_test_qemu(cfg: &Config, disc: &Discovery, timeout_secs: u64) -> Result<()> {
@@ -832,13 +1150,11 @@ pub fn run_dhcp_test_qemu(cfg: &Config, disc: &Discovery, timeout_secs: u64) -> 
         let backend_ref: &dyn vmm::HypervisorBackend = backend.as_ref();
         let mut instance = backend_ref.start_headless(cfg, &vmcfg)?;
 
-        let result = wait_for_dhcp_result(&mut instance, timeout_secs, &start, &serial_path);
-        let _ = instance.kill();
-        result
+        run_dhcp_attempt(instance.as_mut(), timeout_secs, &start, &serial_path)
     })();
     // Always restore the real hive, even if the image build or VM start failed.
     let restore = image::restore_hive(cfg);
-    result.and(restore.map_err(Into::into))
+    merge_with_restore(result, restore)
 }
 
 /// Localized `dhcptest` markers. The guest locale selects the strings, so the
@@ -863,7 +1179,7 @@ fn contains_any_marker(text: &str, markers: &[&str]) -> bool {
     text.lines().any(|line| {
         let clean = strip_ansi(line);
         let trimmed = clean.trim();
-        markers.iter().any(|marker| trimmed == *marker)
+        markers.contains(&trimmed)
     })
 }
 
@@ -879,105 +1195,240 @@ fn dhcp_test_failed(text: &str) -> bool {
     contains_any_marker(text, DHCP_FAILED_MARKERS)
 }
 
-fn wait_for_dhcp_result(
-    instance: &mut Box<dyn vmm::VmInstance>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DhcpVerdict {
+    Passed,
+    FailedMarker,
+    Timeout,
+    UnexpectedExit(vmm::VmExit),
+    BackendError(String),
+    Incomplete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DhcpOutcome {
+    verdict: DhcpVerdict,
+    cleanup_failure: Option<String>,
+}
+
+impl DhcpOutcome {
+    fn is_success(&self) -> bool {
+        matches!(self.verdict, DhcpVerdict::Passed) && self.cleanup_failure.is_none()
+    }
+
+    fn category(&self) -> String {
+        if matches!(self.verdict, DhcpVerdict::Passed) && self.cleanup_failure.is_some() {
+            return "CLEANUP FAILURE".into();
+        }
+        match &self.verdict {
+            DhcpVerdict::Passed => "PASSED".into(),
+            DhcpVerdict::FailedMarker => "FAILED (explicit failure marker)".into(),
+            DhcpVerdict::Timeout => "TIMEOUT".into(),
+            DhcpVerdict::UnexpectedExit(exit) => format!("UNEXPECTED EXIT ({exit})"),
+            DhcpVerdict::BackendError(error) => format!("BACKEND ERROR ({error})"),
+            DhcpVerdict::Incomplete => "INCOMPLETE".into(),
+        }
+    }
+
+    fn failure_message(&self) -> Option<String> {
+        if self.is_success() {
+            return None;
+        }
+        let mut reason = match &self.verdict {
+            DhcpVerdict::Passed => "DHCP test passed but VM cleanup failed".to_string(),
+            DhcpVerdict::FailedMarker => "guest reported an explicit DHCP failure marker".to_string(),
+            DhcpVerdict::Timeout => "timed out waiting for DHCP completion".to_string(),
+            DhcpVerdict::UnexpectedExit(exit) => {
+                format!("VM exited unexpectedly before DHCP completion ({exit})")
+            }
+            DhcpVerdict::BackendError(error) => format!("backend/serial error: {error}"),
+            DhcpVerdict::Incomplete => {
+                "DHCP completion marker present without an explicit pass marker".to_string()
+            }
+        };
+        if let Some(ref cleanup) = self.cleanup_failure {
+            reason.push_str(&format!("; cleanup failure: {cleanup}"));
+        }
+        Some(reason)
+    }
+}
+
+struct DhcpWait {
+    outcome: DhcpOutcome,
+    output_lines: Vec<String>,
+}
+
+fn read_dhcp_serial_into(
+    path: &Path,
+    offset: &mut u64,
+    pending: &mut String,
+    output_lines: &mut Vec<String>,
+) -> Result<()> {
+    let (data, new_offset) = read_serial_since(path, *offset)?;
+    *offset = new_offset;
+    pending.push_str(&data);
+    while let Some(pos) = pending.find('\n') {
+        let raw: String = pending.drain(..=pos).collect();
+        let clean = strip_ansi(raw.trim_end_matches(['\r', '\n'])).trim().to_string();
+        if !clean.is_empty() {
+            print_dhcp_serial_line(&clean);
+            output_lines.push(clean);
+        }
+    }
+    Ok(())
+}
+
+fn classify_dhcp_text(text: &str) -> Option<DhcpVerdict> {
+    if dhcp_test_failed(text) {
+        Some(DhcpVerdict::FailedMarker)
+    } else if dhcp_test_complete(text) {
+        if dhcp_test_passed(text) {
+            Some(DhcpVerdict::Passed)
+        } else {
+            Some(DhcpVerdict::Incomplete)
+        }
+    } else {
+        None
+    }
+}
+
+fn wait_for_dhcp_result_with(
+    instance: &mut dyn vmm::VmInstance,
+    timeout: Duration,
+    serial_path: &Path,
+    initial_delay: Duration,
+    poll_interval: Duration,
+) -> DhcpWait {
+    let deadline = Instant::now() + timeout;
+    let mut output_lines: Vec<String> = Vec::new();
+    let mut pending = String::new();
+    let mut last_serial_len = 0u64;
+    let mut verdict: Option<DhcpVerdict> = None;
+
+    if !initial_delay.is_zero() {
+        std::thread::sleep(initial_delay);
+    }
+
+    while verdict.is_none() {
+        if let Err(e) = read_dhcp_serial_into(
+            serial_path,
+            &mut last_serial_len,
+            &mut pending,
+            &mut output_lines,
+        ) {
+            verdict = Some(DhcpVerdict::BackendError(format!(
+                "failed to read DHCP serial log '{}': {e:#}",
+                serial_path.display()
+            )));
+            break;
+        }
+        let full_text = output_lines.join("\n");
+        if let Some(found) = classify_dhcp_text(&full_text) {
+            verdict = Some(found);
+            break;
+        }
+        if Instant::now() >= deadline {
+            verdict = Some(DhcpVerdict::Timeout);
+            break;
+        }
+        match instance.wait_timeout(Duration::from_millis(100)) {
+            Ok(Some(exit)) => {
+                if let Err(e) = read_dhcp_serial_into(
+                    serial_path,
+                    &mut last_serial_len,
+                    &mut pending,
+                    &mut output_lines,
+                ) {
+                    verdict = Some(DhcpVerdict::BackendError(format!(
+                        "failed to read DHCP serial log '{}' after VM exit: {e:#}",
+                        serial_path.display()
+                    )));
+                    break;
+                }
+                flush_pending(&mut pending, &mut output_lines);
+                let full_text = output_lines.join("\n");
+                verdict = Some(
+                    classify_dhcp_text(&full_text)
+                        .unwrap_or(DhcpVerdict::UnexpectedExit(exit)),
+                );
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                verdict = Some(DhcpVerdict::BackendError(format!(
+                    "failed to wait for VM: {e:#}"
+                )));
+                break;
+            }
+        }
+        std::thread::sleep(poll_interval);
+    }
+
+    // Keep partial chunks: flush them before final classification and only
+    // then decide, so an explicit FAIL marker wins over a timeout.
+    flush_pending(&mut pending, &mut output_lines);
+    let full_text = output_lines.join("\n");
+    let mut verdict = verdict.unwrap_or(DhcpVerdict::Timeout);
+    if !matches!(verdict, DhcpVerdict::BackendError(_)) {
+        if dhcp_test_failed(&full_text) {
+            verdict = DhcpVerdict::FailedMarker;
+        } else if matches!(verdict, DhcpVerdict::Timeout | DhcpVerdict::Incomplete)
+            && dhcp_test_complete(&full_text)
+        {
+            verdict = if dhcp_test_passed(&full_text) {
+                DhcpVerdict::Passed
+            } else {
+                DhcpVerdict::Incomplete
+            };
+        }
+    }
+
+    DhcpWait {
+        outcome: DhcpOutcome {
+            verdict,
+            cleanup_failure: None,
+        },
+        output_lines,
+    }
+}
+
+fn apply_dhcp_cleanup(outcome: &mut DhcpOutcome, kill_result: Result<()>) {
+    if let Err(e) = kill_result {
+        let message = format!("failed to stop VM after DHCP test: {e:#}");
+        outcome.cleanup_failure = Some(match outcome.cleanup_failure.take() {
+            Some(previous) => format!("{previous}; {message}"),
+            None => message,
+        });
+    }
+}
+
+fn run_dhcp_attempt(
+    instance: &mut dyn vmm::VmInstance,
     timeout_secs: u64,
     start: &Instant,
     serial_path: &Path,
 ) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    let mut output_lines: Vec<String> = vec![];
-    let mut pending = String::new();
-    let mut last_serial_len = 0u64;
-    let mut dhcp_done = false;
-    let mut dhcp_passed = false;
-    let mut dhcp_failed = false;
-    let mut unexpected_exit: Option<String> = None;
-    let mut timed_out = false;
-
     println!("  Waiting for DHCP test to complete...");
-    std::thread::sleep(Duration::from_secs(3));
-
-    while Instant::now() < deadline {
-        if let Ok((new_data, new_offset)) = read_serial_since(serial_path, last_serial_len) {
-            last_serial_len = new_offset;
-            pending.push_str(&new_data);
-            while let Some(pos) = pending.find('\n') {
-                let raw: String = pending.drain(..=pos).collect();
-                let clean = strip_ansi(raw.trim_end_matches(['\r', '\n'])).trim().to_string();
-                if !clean.is_empty() {
-                    print_dhcp_serial_line(&clean);
-                    output_lines.push(clean);
-                }
-            }
-        }
-        let full_text = output_lines.join("\n");
-        if dhcp_test_complete(&full_text) {
-            dhcp_done = true;
-            dhcp_passed = dhcp_test_passed(&full_text);
-            dhcp_failed = dhcp_test_failed(&full_text);
-            break;
-        }
-        if dhcp_test_failed(&full_text) {
-            dhcp_failed = true;
-            break;
-        }
-        if let Some(exit) = instance.wait_timeout(Duration::from_millis(100))? {
-            flush_pending(&mut pending, &mut output_lines);
-            let full_text = output_lines.join("\n");
-            dhcp_done = dhcp_test_complete(&full_text);
-            dhcp_passed = dhcp_test_passed(&full_text);
-            dhcp_failed = dhcp_test_failed(&full_text);
-            if !dhcp_done {
-                unexpected_exit = Some(format!("VM exited before DHCP completion ({})", exit));
-            }
-            break;
-        }
-        if Instant::now() >= deadline {
-            timed_out = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(300));
-    }
-    flush_pending(&mut pending, &mut output_lines);
-    let full_text = output_lines.join("\n");
-    if !dhcp_done && dhcp_test_complete(&full_text) {
-        dhcp_done = true;
-        dhcp_passed = dhcp_test_passed(&full_text);
-        dhcp_failed = dhcp_test_failed(&full_text);
-    }
-    if !dhcp_failed {
-        dhcp_failed = dhcp_test_failed(&full_text);
-    }
-    if dhcp_done && !dhcp_test_passed(&full_text) {
-        dhcp_passed = false;
-    }
-    if Instant::now() >= deadline && !dhcp_done && unexpected_exit.is_none() {
-        timed_out = true;
-    }
-
+    let wait = wait_for_dhcp_result_with(
+        instance,
+        Duration::from_secs(timeout_secs),
+        serial_path,
+        Duration::from_secs(3),
+        Duration::from_millis(300),
+    );
+    let mut outcome = wait.outcome;
+    apply_dhcp_cleanup(&mut outcome, instance.kill());
     let elapsed = start.elapsed();
-    if timed_out {
-        println!("  {} DHCP test timed out after {:.0}s", "[!]".bold().red(), elapsed.as_secs_f64());
-    }
     println!();
-    print_dhcp_test_result(&output_lines, dhcp_passed, dhcp_done, elapsed);
-
-    if let Some(exit) = unexpected_exit {
-        anyhow::bail!("DHCP test failed: {}", exit);
+    print_dhcp_test_result(&wait.output_lines, &outcome, elapsed);
+    match outcome.failure_message() {
+        None => Ok(()),
+        Some(reason) => anyhow::bail!(
+            "DHCP test failed after {:.1}s: {}",
+            elapsed.as_secs_f64(),
+            reason
+        ),
     }
-    if timed_out {
-        anyhow::bail!("DHCP test timed out after {:.0}s", elapsed.as_secs_f64());
-    }
-    if !dhcp_done || !dhcp_passed || dhcp_failed {
-        anyhow::bail!(
-            "DHCP test failed (done={}, passed={}, failed={})",
-            dhcp_done,
-            dhcp_passed,
-            dhcp_failed
-        );
-    }
-    Ok(())
 }
 
 fn print_dhcp_serial_line(line: &str) {
@@ -993,23 +1444,42 @@ fn print_dhcp_serial_line(line: &str) {
     else if line.contains("[DHCPTEST] ERROR") || line.contains("PANIC") || line.contains("panic") { println!("  {} {}", "[!]".bold().red(), line); }
 }
 
-fn print_dhcp_test_result(lines: &[String], dhcp_passed: bool, dhcp_done: bool, elapsed: Duration) {
-    println!("{}", "=".repeat(60));
-    println!("{}", "DHCP TEST RESULTS".bold());
-    println!("{}", "=".repeat(60));
-    if dhcp_done {
-        if dhcp_passed { println!("  {} DHCP test: PASSED", "[PASS]".bold().green()); }
-        else { println!("  {} DHCP test: FAILED", "[FAIL]".bold().red()); }
-    } else { println!("  {} DHCP test: TIMEOUT", "[!]".bold().red()); }
-    println!("  Duration: {:.1}s", elapsed.as_secs_f64());
-    println!();
-    println!("{}", "SERIAL OUTPUT SUMMARY".bold());
-    println!("{}", "-".repeat(60));
-    for line in lines { if line.contains("[DHCPTEST]") { println!("  {}", line.trim()); } }
-    println!();
-    if dhcp_done && dhcp_passed { println!("{} DHCP INTEGRATION TEST: SUCCESS", "[✓]".bold().green()); }
-    else { println!("{} DHCP INTEGRATION TEST: FAILED", "[✗]".bold().red()); }
-    println!("  Duration: {:.1}s", elapsed.as_secs_f64());
+fn render_dhcp_test_result(lines: &[String], outcome: &DhcpOutcome, elapsed: Duration) -> String {
+    let mut out = String::new();
+    let _ = writeln!(&mut out, "{}", "=".repeat(60));
+    let _ = writeln!(&mut out, "{}", "DHCP TEST RESULTS".bold());
+    let _ = writeln!(&mut out, "{}", "=".repeat(60));
+    let label = outcome.category();
+    if outcome.is_success() {
+        let _ = writeln!(&mut out, "  {} DHCP test: {}", "[PASS]".bold().green(), label);
+    } else if matches!(outcome.verdict, DhcpVerdict::Timeout | DhcpVerdict::BackendError(_)) {
+        let _ = writeln!(&mut out, "  {} DHCP test: {}", "[!]".bold().red(), label);
+    } else {
+        let _ = writeln!(&mut out, "  {} DHCP test: {}", "[FAIL]".bold().red(), label);
+    }
+    if let Some(ref cleanup) = outcome.cleanup_failure {
+        let _ = writeln!(&mut out, "  {} Cleanup failure: {}", "[!]".bold().red(), cleanup);
+    }
+    let _ = writeln!(&mut out, "  Duration: {:.1}s", elapsed.as_secs_f64());
+    let _ = writeln!(&mut out);
+    let _ = writeln!(&mut out, "{}", "SERIAL OUTPUT SUMMARY".bold());
+    let _ = writeln!(&mut out, "{}", "-".repeat(60));
+    for line in lines {
+        if line.contains("[DHCPTEST]") {
+            let _ = writeln!(&mut out, "  {}", line.trim());
+        }
+    }
+    let _ = writeln!(&mut out);
+    if outcome.is_success() {
+        let _ = writeln!(&mut out, "{} DHCP INTEGRATION TEST: SUCCESS", "[✓]".bold().green());
+    } else {
+        let _ = writeln!(&mut out, "{} DHCP INTEGRATION TEST: FAILED", "[✗]".bold().red());
+    }
+    out
+}
+
+fn print_dhcp_test_result(lines: &[String], outcome: &DhcpOutcome, elapsed: Duration) {
+    print!("{}", render_dhcp_test_result(lines, outcome, elapsed));
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -1025,8 +1495,19 @@ fn strip_ansi(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{analyze_results, dhcp_test_complete, dhcp_test_failed, dhcp_test_passed,
-                flush_pending, is_stall, userland_suites_finished, TestResult};
+    use super::{
+        analyze_results, apply_dhcp_cleanup, dhcp_test_complete, dhcp_test_failed,
+        dhcp_test_passed, finish_attempt_after_wait, flush_pending, is_stall, merge_with_restore,
+        render_dhcp_test_result, run_campaign_with_writer, userland_suites_finished,
+        wait_for_dhcp_result_with, wait_for_test_completion, AttemptResult, DhcpVerdict,
+        TestOptions, TestResult,
+    };
+    use crate::vmm::{VmExit, VmInstance};
+    use std::collections::VecDeque;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     fn result_with(panics: &[&str]) -> TestResult {
         TestResult {
@@ -1043,9 +1524,108 @@ mod tests {
             unexpected_exit: None,
             timed_out: false,
             stalled: false,
+            cleanup_failure: None,
+            strict_violation: None,
             retried: false,
             log_path: String::new(),
         }
+    }
+
+    fn test_opts(iterations: u32, stall_retries: u32, strict: bool) -> TestOptions {
+        TestOptions {
+            storage: crate::vmm::StorageMode::Ahci,
+            iterations,
+            timeout: 1,
+            backend: "mock".into(),
+            stall_retries,
+            fresh_disk: false,
+            strict,
+        }
+    }
+
+    fn passing_result() -> TestResult {
+        analyze_results(&lines(&valid_text())).unwrap()
+    }
+
+    fn stalled_result(log: &str) -> TestResult {
+        let mut result = passing_result();
+        result.stalled = true;
+        result.kernel_tests_passed = false;
+        result.command_tests_passed = false;
+        result.shell_tests_passed = false;
+        result.missing_probes = vec!["PACK".into()];
+        result.log_path = log.into();
+        result
+    }
+
+    fn attempt(iter: u32, number: u32, mut result: TestResult) -> AttemptResult {
+        if result.log_path.is_empty() {
+            result.log_path = format!("/tmp/mock-{iter}-{number}.log");
+        }
+        AttemptResult {
+            iteration: iter,
+            attempt: number,
+            result,
+            elapsed: Duration::from_millis(10),
+        }
+    }
+
+    struct MockInstance {
+        waits: VecDeque<std::result::Result<Option<VmExit>, String>>,
+        kill_result: std::result::Result<(), String>,
+        kill_calls: Arc<AtomicU32>,
+    }
+
+    impl MockInstance {
+        fn new() -> Self {
+            Self {
+                waits: VecDeque::new(),
+                kill_result: Ok(()),
+                kill_calls: Arc::new(AtomicU32::new(0)),
+            }
+        }
+    }
+
+    impl VmInstance for MockInstance {
+        fn serial_path(&self) -> Option<&Path> {
+            None
+        }
+
+        fn wait_timeout(&mut self, _timeout: Duration) -> anyhow::Result<Option<VmExit>> {
+            match self.waits.pop_front() {
+                Some(Ok(value)) => Ok(value),
+                Some(Err(message)) => anyhow::bail!("{message}"),
+                None => Ok(None),
+            }
+        }
+
+        fn kill(&mut self) -> anyhow::Result<()> {
+            self.kill_calls.fetch_add(1, Ordering::SeqCst);
+            match &self.kill_result {
+                Ok(()) => Ok(()),
+                Err(message) => anyhow::bail!("{message}"),
+            }
+        }
+
+        fn pid(&self) -> Option<u32> {
+            Some(4242)
+        }
+    }
+
+    fn temp_serial(tag: &str, content: &str) -> PathBuf {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "neodev-test-serial-{}-{}-{}",
+            std::process::id(),
+            tag,
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("serial.log");
+        std::fs::write(&path, content).unwrap();
+        path
     }
 
     fn valid_text() -> String {
@@ -1065,9 +1645,10 @@ mod tests {
 
     #[test]
     fn stall_is_retryable_but_assertion_failure_is_not() {
-        assert!(is_stall(&result_with(&[
-            "STALL: no serial progress for 120s (hung after the last line)"
-        ])));
+        let mut stalled = result_with(&[]);
+        stalled.stalled = true;
+        stalled.missing_probes.push("PACK".into());
+        assert!(is_stall(&stalled));
         assert!(!is_stall(&result_with(&["PANIC: kernel page fault"])));
         assert!(!is_stall(&result_with(&[])));
     }
@@ -1318,13 +1899,17 @@ mod tests {
 
     #[test]
     fn stall_with_other_failures_is_not_retryable() {
-        let mut r = result_with(&["STALL: no serial progress"]);
+        let mut r = stalled_result("/tmp/stall.log");
         r.probe_failures.push("[PACK] FAIL install write".into());
         assert!(!is_stall(&r));
-        let mut r = result_with(&["STALL: no serial progress"]);
+        let mut r = stalled_result("/tmp/stall.log");
         r.unexpected_exit = Some("VM exited unexpectedly".into());
         assert!(!is_stall(&r));
-        let r = result_with(&["STALL: no serial progress", "KERNEL PANIC"]);
+        let mut r = stalled_result("/tmp/stall.log");
+        r.panics.push("KERNEL PANIC".into());
+        assert!(!is_stall(&r));
+        let mut r = stalled_result("/tmp/stall.log");
+        r.cleanup_failure = Some("kill failed".into());
         assert!(!is_stall(&r));
     }
 
@@ -1337,5 +1922,443 @@ mod tests {
         let result = analyze_results(&lines(&text)).unwrap();
         assert!(result.is_success(), "unexpected failure: missing={:?} probes={:?}", result.missing_probes, result.probe_failures);
         assert_eq!(result.skipped_probes.len(), 1);
+    }
+
+    #[test]
+    fn campaign_prints_one_overall_line_and_no_per_attempt_overall() {
+        let mut output = Vec::new();
+        let campaign = run_campaign_with_writer(
+            &test_opts(1, 0, false),
+            |iter, number| Ok(attempt(iter, number, passing_result())),
+            &mut output,
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert_eq!(text.matches("OVERALL:").count(), 1, "output:\n{text}");
+        assert!(text.contains("OVERALL: PASSED"));
+        assert!(!text.contains("Attempt result: iteration 1, attempt 1\n  OVERALL:"));
+        assert_eq!(text.matches("Attempt result:").count(), 1);
+        assert!(campaign.is_success());
+        assert_eq!(campaign.attempts.len(), 1);
+    }
+
+    #[test]
+    fn strict_retry_is_failed_in_final_output_and_campaign_status() {
+        let mut output = Vec::new();
+        let campaign = run_campaign_with_writer(
+            &test_opts(1, 1, true),
+            |iter, number| {
+                let result = if number == 1 {
+                    stalled_result("/tmp/attempt-1-failed.log")
+                } else {
+                    passing_result()
+                };
+                Ok(attempt(iter, number, result))
+            },
+            &mut output,
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert_eq!(text.matches("OVERALL:").count(), 1, "output:\n{text}");
+        assert!(text.contains("OVERALL: FAILED"), "output:\n{text}");
+        assert!(!text.contains("OVERALL: PASSED"));
+        assert!(!campaign.is_success());
+        assert_eq!(campaign.attempts.len(), 2);
+        assert!(campaign.iterations[0].strict_violation.is_some());
+        assert!(!text.contains("Succeeded after retry"));
+        assert!(!text.contains("Passed after retry"));
+    }
+
+    #[test]
+    fn retries_exhausted_never_claim_success_after_retry() {
+        let mut output = Vec::new();
+        let campaign = run_campaign_with_writer(
+            &test_opts(1, 1, false),
+            |iter, number| {
+                Ok(attempt(
+                    iter,
+                    number,
+                    stalled_result(&format!("/tmp/exhausted-{number}.log")),
+                ))
+            },
+            &mut output,
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert_eq!(text.matches("OVERALL:").count(), 1);
+        assert!(text.contains("OVERALL: FAILED"));
+        assert!(!text.contains("Succeeded after retry"));
+        assert!(!text.contains("Passed after retry"));
+        assert!(!campaign.is_success());
+        assert_eq!(campaign.attempts.len(), 2);
+        assert!(campaign.attempts.iter().all(|a| a.result.stalled));
+    }
+
+    #[test]
+    fn prior_failed_attempt_diagnostics_and_logs_are_retained() {
+        let mut output = Vec::new();
+        let campaign = run_campaign_with_writer(
+            &test_opts(1, 1, false),
+            |iter, number| {
+                let result = if number == 1 {
+                    stalled_result("/tmp/prior-attempt-1.log")
+                } else {
+                    passing_result()
+                };
+                Ok(attempt(iter, number, result))
+            },
+            &mut output,
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(campaign.is_success());
+        assert_eq!(campaign.attempts.len(), 2);
+        assert_eq!(
+            campaign.attempts[0].result.log_path,
+            "/tmp/prior-attempt-1.log"
+        );
+        assert!(text.contains("/tmp/prior-attempt-1.log"));
+        assert!(text.contains("Failed attempt diagnostics retained"));
+        assert!(text.contains("stalled"));
+
+        let mut failing = passing_result();
+        failing.kernel_tests_passed = false;
+        failing.kernel_failed_tests = vec!["rq_one".into()];
+        failing.panics = vec!["KERNEL PANIC marker line".into()];
+        failing.probe_failures = vec!["[PACK] FAIL install".into()];
+        let mut output = Vec::new();
+        let campaign = run_campaign_with_writer(
+            &test_opts(1, 0, false),
+            |iter, number| {
+                Ok(attempt(
+                    iter,
+                    number,
+                    if number == 1 {
+                        failing.clone()
+                    } else {
+                        passing_result()
+                    },
+                ))
+            },
+            &mut output,
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(!campaign.is_success());
+        assert_eq!(campaign.attempts.len(), 1);
+        assert!(text.contains("KERNEL PANIC marker line"));
+        assert!(text.contains("[PACK] FAIL install"));
+        assert!(text.contains("rq_one"));
+    }
+
+    #[test]
+    fn multi_iteration_earlier_retry_still_fails_strict_campaign() {
+        let mut output = Vec::new();
+        let campaign = run_campaign_with_writer(
+            &test_opts(2, 1, true),
+            |iter, number| {
+                let result = if iter == 1 && number == 1 {
+                    stalled_result("/tmp/multi-iter1-attempt1.log")
+                } else {
+                    passing_result()
+                };
+                Ok(attempt(iter, number, result))
+            },
+            &mut output,
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert_eq!(campaign.attempts.len(), 3);
+        assert_eq!(campaign.iterations.len(), 2);
+        assert!(campaign.iterations[0].strict_violation.is_some());
+        assert!(campaign.iterations[1].is_success());
+        assert!(!campaign.is_success());
+        assert_eq!(text.matches("OVERALL:").count(), 1);
+        assert!(text.contains("OVERALL: FAILED"));
+        assert!(!text.contains("OVERALL: PASSED"));
+        assert!(text.contains("/tmp/multi-iter1-attempt1.log"));
+    }
+
+    #[test]
+    fn non_strict_retry_can_succeed_but_keeps_attempt_history() {
+        let mut output = Vec::new();
+        let campaign = run_campaign_with_writer(
+            &test_opts(1, 1, false),
+            |iter, number| {
+                let result = if number == 1 {
+                    stalled_result("/tmp/nonstrict-attempt1.log")
+                } else {
+                    passing_result()
+                };
+                Ok(attempt(iter, number, result))
+            },
+            &mut output,
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(campaign.is_success());
+        assert_eq!(campaign.attempts.len(), 2);
+        assert!(campaign.iterations[0].retried);
+        assert_eq!(text.matches("OVERALL:").count(), 1);
+        assert!(text.contains("OVERALL: PASSED"));
+        assert!(text.contains("/tmp/nonstrict-attempt1.log"));
+    }
+
+    #[test]
+    fn campaign_rejects_zero_iterations() {
+        let mut output = Vec::new();
+        let error = run_campaign_with_writer(
+            &test_opts(0, 0, false),
+            |iter, number| Ok(attempt(iter, number, passing_result())),
+            &mut output,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("iterations"));
+    }
+
+    #[test]
+    fn any_unexpected_vm_exit_fails_even_with_zero_status() {
+        let missing = Path::new("/tmp/neodev-test-missing-serial-file");
+        for exit in [VmExit::Exited(0), VmExit::Signaled(9), VmExit::StoppedUnknown] {
+            let mut mock = MockInstance::new();
+            mock.waits.push_back(Ok(Some(exit)));
+            let result = wait_for_test_completion(&mut mock, 5, missing).unwrap();
+            let found = result.unexpected_exit.clone().expect("unexpected exit missing");
+            assert!(found.contains(&exit.to_string()), "{found} vs {exit}");
+            assert!(!result.is_success());
+            assert!(result.panics.is_empty());
+        }
+    }
+
+    #[test]
+    fn timeout_stall_and_assertion_categories_are_separate() {
+        let missing = Path::new("/tmp/neodev-test-missing-serial-file");
+        let mut mock = MockInstance::new();
+        let timed_out = wait_for_test_completion(&mut mock, 0, missing).unwrap();
+        assert!(timed_out.timed_out);
+        assert!(timed_out.panics.is_empty());
+        assert!(!timed_out.is_success());
+        assert!(timed_out.failure_categories().contains(&"timed_out"));
+        assert!(!timed_out.failure_categories().contains(&"kernel_assertion"));
+
+        let stalled = stalled_result("/tmp/stall.log");
+        assert!(stalled.stalled);
+        assert!(stalled.panics.is_empty());
+        assert!(!stalled.is_success());
+        assert!(stalled.failure_categories().contains(&"stalled"));
+        assert!(!stalled.failure_categories().contains(&"kernel_assertion"));
+
+        let assertion = analyze_results(&lines(
+            "TEST rq_one ... FAIL: assertion failed\n\
+             2 kernel tests passed, 1 failed.\n\
+             ALL_TESTS_COMPLETE",
+        ))
+        .unwrap();
+        assert!(!assertion.kernel_tests_passed);
+        assert!(!assertion.timed_out);
+        assert!(!assertion.stalled);
+        assert!(assertion.panics.is_empty());
+        assert!(assertion.failure_categories().contains(&"kernel_assertion"));
+        assert!(!assertion.failure_categories().contains(&"stalled"));
+    }
+
+    #[test]
+    fn kill_failure_is_a_cleanup_failure_never_success() {
+        let mut mock = MockInstance::new();
+        mock.kill_result = Err("kill exploded".into());
+        let result = finish_attempt_after_wait(
+            &mut mock,
+            Ok(passing_result()),
+            Path::new("/tmp/test-cleanup.log"),
+        )
+        .unwrap();
+        assert_eq!(mock.kill_calls.load(Ordering::SeqCst), 1);
+        let cleanup = result.cleanup_failure.clone().expect("cleanup failure missing");
+        assert!(cleanup.contains("kill exploded"));
+        assert!(!result.is_success());
+        assert!(result.failure_categories().contains(&"cleanup_failure"));
+        assert_eq!(result.log_path, "/tmp/test-cleanup.log");
+    }
+
+    #[test]
+    fn wait_error_still_kills_vm_and_preserves_both_errors() {
+        let mut mock = MockInstance::new();
+        mock.waits.push_back(Err("backend wait failed".into()));
+        let err = wait_for_test_completion(&mut mock, 1, Path::new("/tmp/missing.log")).unwrap_err();
+        assert!(format!("{:#}", err).contains("backend wait failed"));
+
+        let mut mock = MockInstance::new();
+        let err = finish_attempt_after_wait(
+            &mut mock,
+            Err(anyhow::anyhow!("wait failed")),
+            Path::new("/tmp/test-wait-error.log"),
+        )
+        .unwrap_err();
+        assert_eq!(mock.kill_calls.load(Ordering::SeqCst), 1);
+        assert!(format!("{:#}", err).contains("wait failed"));
+
+        let mut mock = MockInstance::new();
+        mock.kill_result = Err("kill also failed".into());
+        let err = finish_attempt_after_wait(
+            &mut mock,
+            Err(anyhow::anyhow!("wait failed")),
+            Path::new("/tmp/test-wait-error.log"),
+        )
+        .unwrap_err();
+        assert_eq!(mock.kill_calls.load(Ordering::SeqCst), 1);
+        let message = format!("{:#}", err);
+        assert!(message.contains("wait failed"));
+        assert!(message.contains("kill also failed"));
+    }
+
+    #[test]
+    fn restore_failure_is_preserved_alongside_original_error() {
+        let err = merge_with_restore(
+            Err(anyhow::anyhow!("vm test failed")),
+            Err(anyhow::anyhow!("hive restore failed")),
+        )
+        .unwrap_err();
+        let message = format!("{:#}", err);
+        assert!(message.contains("vm test failed"), "{message}");
+        assert!(message.contains("hive restore failed"), "{message}");
+        let err = merge_with_restore(Err(anyhow::anyhow!("test only")), Ok(())).unwrap_err();
+        assert!(err.to_string().contains("test only"));
+        let err = merge_with_restore(Ok(()), Err(anyhow::anyhow!("restore only"))).unwrap_err();
+        assert!(err.to_string().contains("restore only"));
+        assert!(merge_with_restore(Ok(()), Ok(())).is_ok());
+    }
+
+    #[test]
+    fn dhcp_fail_marker_is_reported_as_failure_not_timeout() {
+        // No trailing newline: pending chunk must be retained and flushed so
+        // the explicit FAIL marker beats the deadline.
+        let path = temp_serial("dhcp-fail", "DHCPTEST_FAILED");
+        let mut mock = MockInstance::new();
+        let wait = wait_for_dhcp_result_with(
+            &mut mock,
+            Duration::from_millis(40),
+            &path,
+            Duration::ZERO,
+            Duration::from_millis(2),
+        );
+        assert_eq!(wait.outcome.verdict, DhcpVerdict::FailedMarker);
+        assert!(!wait.outcome.is_success());
+        assert!(wait.output_lines.iter().any(|line| line == "DHCPTEST_FAILED"));
+        let rendered = render_dhcp_test_result(&wait.output_lines, &wait.outcome, Duration::from_millis(90));
+        assert!(rendered.contains("FAILED (explicit failure marker)"), "{rendered}");
+        assert!(!rendered.contains("TIMEOUT"), "{rendered}");
+        assert_eq!(rendered.matches("Duration:").count(), 1, "{rendered}");
+        assert_eq!(rendered.matches("DHCP INTEGRATION TEST:").count(), 1, "{rendered}");
+        assert!(rendered.contains("DHCP INTEGRATION TEST: FAILED"));
+    }
+
+    #[test]
+    fn dhcp_timeout_is_reported_as_timeout() {
+        let path = temp_serial("dhcp-timeout", "");
+        let mut mock = MockInstance::new();
+        let wait = wait_for_dhcp_result_with(
+            &mut mock,
+            Duration::from_millis(30),
+            &path,
+            Duration::ZERO,
+            Duration::from_millis(2),
+        );
+        assert_eq!(wait.outcome.verdict, DhcpVerdict::Timeout);
+        let rendered = render_dhcp_test_result(&wait.output_lines, &wait.outcome, Duration::from_millis(30));
+        assert!(rendered.contains("DHCP test: TIMEOUT"), "{rendered}");
+        assert!(rendered.contains("DHCP INTEGRATION TEST: FAILED"));
+        assert_eq!(rendered.matches("Duration:").count(), 1);
+        assert_eq!(rendered.matches("DHCP INTEGRATION TEST:").count(), 1);
+    }
+
+    #[test]
+    fn dhcp_unexpected_exit_preserves_vm_exit_status() {
+        for exit in [VmExit::Exited(7), VmExit::Signaled(9)] {
+            let path = temp_serial("dhcp-exit", "");
+            let mut mock = MockInstance::new();
+            mock.waits.push_back(Ok(Some(exit)));
+            let wait = wait_for_dhcp_result_with(
+                &mut mock,
+                Duration::from_secs(1),
+                &path,
+                Duration::ZERO,
+                Duration::from_millis(1),
+            );
+            assert_eq!(wait.outcome.verdict, DhcpVerdict::UnexpectedExit(exit));
+            let message = wait.outcome.failure_message().unwrap();
+            assert!(message.contains(&exit.to_string()), "{message}");
+            let rendered =
+                render_dhcp_test_result(&wait.output_lines, &wait.outcome, Duration::from_millis(5));
+            assert!(rendered.contains("UNEXPECTED EXIT"), "{rendered}");
+            assert!(rendered.contains(&exit.to_string()), "{rendered}");
+            assert!(rendered.contains("DHCP INTEGRATION TEST: FAILED"));
+        }
+    }
+
+    #[test]
+    fn dhcp_cleanup_failure_fails_even_after_pass_marker() {
+        let path = temp_serial("dhcp-cleanup", "DHCPTEST_PASSED\nDHCPTEST_COMPLETE\n");
+        let mut mock = MockInstance::new();
+        let wait = wait_for_dhcp_result_with(
+            &mut mock,
+            Duration::from_secs(1),
+            &path,
+            Duration::ZERO,
+            Duration::from_millis(1),
+        );
+        assert_eq!(wait.outcome.verdict, DhcpVerdict::Passed);
+        assert!(wait.outcome.is_success());
+        let mut outcome = wait.outcome;
+        apply_dhcp_cleanup(&mut outcome, Err(anyhow::anyhow!("poweroff failed")));
+        assert!(!outcome.is_success());
+        assert_eq!(outcome.category(), "CLEANUP FAILURE");
+        assert!(outcome
+            .failure_message()
+            .unwrap()
+            .contains("poweroff failed"));
+        let rendered = render_dhcp_test_result(&wait.output_lines, &outcome, Duration::from_millis(10));
+        assert!(rendered.contains("CLEANUP FAILURE"), "{rendered}");
+        assert!(rendered.contains("DHCP INTEGRATION TEST: FAILED"));
+        assert_eq!(rendered.matches("Duration:").count(), 1);
+        assert_eq!(rendered.matches("DHCP INTEGRATION TEST:").count(), 1);
+    }
+
+    #[test]
+    fn dhcp_backend_and_serial_errors_are_not_timeouts() {
+        let path = temp_serial("dhcp-wait-error", "");
+        let mut mock = MockInstance::new();
+        mock.waits.push_back(Err("wait backend exploded".into()));
+        let wait = wait_for_dhcp_result_with(
+            &mut mock,
+            Duration::from_secs(1),
+            &path,
+            Duration::ZERO,
+            Duration::from_millis(1),
+        );
+        assert!(
+            matches!(&wait.outcome.verdict, DhcpVerdict::BackendError(message) if message.contains("wait backend exploded")),
+            "{:?}",
+            wait.outcome.verdict
+        );
+        assert!(!wait.outcome.is_success());
+
+        let path = temp_serial("dhcp-read-error", "");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let mut mock = MockInstance::new();
+        let wait = wait_for_dhcp_result_with(
+            &mut mock,
+            Duration::from_millis(50),
+            &path,
+            Duration::ZERO,
+            Duration::from_millis(1),
+        );
+        assert!(
+            matches!(&wait.outcome.verdict, DhcpVerdict::BackendError(message) if message.contains("failed to read DHCP serial log")),
+            "{:?}",
+            wait.outcome.verdict
+        );
+        assert!(!wait.outcome.is_success());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

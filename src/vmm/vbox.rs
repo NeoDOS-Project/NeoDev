@@ -19,15 +19,11 @@ impl VmInstance for VBoxInstance {
     fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<VmExit>> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            match vm_status(&self.vm_name)? {
-                VmStatus::Running | VmStatus::Paused => {
-                    std::thread::sleep(Duration::from_millis(500))
-                }
-                // VirtualBox does not expose a trustworthy guest exit code via
-                // status alone; never synthesize success (Some(0)).
-                VmStatus::Stopped => return Ok(Some(VmExit::StoppedUnknown)),
-                VmStatus::NotFound => return Ok(None),
+            let status = vm_status(&self.vm_name)?;
+            if let Some(exit) = stopped_status_exit(status) {
+                return Ok(Some(exit));
             }
+            std::thread::sleep(Duration::from_millis(500));
         }
         Ok(None)
     }
@@ -124,7 +120,7 @@ impl HypervisorBackend for VirtualBoxBackend {
             for _ in 0..10 { std::thread::sleep(Duration::from_secs(1)); match vm_status(name)? { VmStatus::Stopped | VmStatus::NotFound => { println!("  VM stopped gracefully"); return Ok(()); } _ => {} } }
             println!("  ACPI timeout, forcing poweroff...");
         }
-        let _ = Command::new("VBoxManage").args(["controlvm", name, "poweroff"]).status();
+        vm_poweroff(name)?;
         println!("  VM powered off");
         Ok(())
     }
@@ -144,6 +140,16 @@ fn which(cmd: &str) -> Option<PathBuf> {
     })
 }
 
+/// VirtualBox does not expose a trustworthy guest exit code via status alone;
+/// never synthesize success (Some(0)). A stopped or vanished VM is an
+/// unknown-exit failure, never "still running forever".
+fn stopped_status_exit(status: VmStatus) -> Option<VmExit> {
+    match status {
+        VmStatus::Running | VmStatus::Paused => None,
+        VmStatus::Stopped | VmStatus::NotFound => Some(VmExit::StoppedUnknown),
+    }
+}
+
 fn vm_exists(name: &str) -> bool {
     Command::new("VBoxManage").args(["showvminfo", name]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
 }
@@ -158,7 +164,22 @@ fn vm_status(name: &str) -> Result<VmStatus> {
 }
 
 fn vm_poweroff(name: &str) -> Result<()> {
-    let _ = Command::new("VBoxManage").args(["controlvm", name, "poweroff"]).status();
+    vm_poweroff_with(Path::new("VBoxManage"), name)
+}
+
+fn vm_poweroff_with(vboxmanage: &Path, name: &str) -> Result<()> {
+    let output = Command::new(vboxmanage)
+        .args(["controlvm", name, "poweroff"])
+        .output()
+        .with_context(|| format!("Failed to run VBoxManage controlvm '{}' poweroff", name))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "VBoxManage controlvm '{}' poweroff failed (status {}): {}",
+            name,
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
     Ok(())
 }
 
@@ -679,6 +700,39 @@ fn has_ip_address(iface: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopped_or_missing_vm_is_unknown_exit_not_running_forever() {
+        assert_eq!(stopped_status_exit(VmStatus::Running), None);
+        assert_eq!(stopped_status_exit(VmStatus::Paused), None);
+        assert_eq!(
+            stopped_status_exit(VmStatus::Stopped),
+            Some(VmExit::StoppedUnknown)
+        );
+        assert_eq!(
+            stopped_status_exit(VmStatus::NotFound),
+            Some(VmExit::StoppedUnknown)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vm_poweroff_checks_vboxmanage_status() {
+        let dir = unique_temp_dir("poweroff-fail");
+        let script = dir.join("fake-VBoxManage");
+        write_executable(&script, "#!/bin/sh\necho 'not running' >&2\nexit 4\n");
+        let err = vm_poweroff_with(&script, "NeoDOS").unwrap_err();
+        let msg = format!("{:#}", err);
+        assert!(msg.contains("poweroff failed"), "{msg}");
+        assert!(msg.contains("not running"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = unique_temp_dir("poweroff-ok");
+        let script = dir.join("fake-VBoxManage");
+        write_executable(&script, "#!/bin/sh\nexit 0\n");
+        vm_poweroff_with(&script, "NeoDOS").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn vrde_args_are_empty_when_disabled() {

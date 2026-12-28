@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.8.3 (2026-12-28)
+
+### Fixed
+
+- **Single authoritative campaign verdict and retained diagnostics.**
+  `neodev test` prints only one final `OVERALL:` line after all iterations and
+  retries; per-attempt lines never claim `PASSED` before strict retry
+  penalties, failed-attempt logs/categories are retained, and `cmd_test`
+  decides solely from the aggregated campaign result.
+- **Cleanup, DHCP and VM exit handling fail closed.** Kill/poweroff failures,
+  unexpected exits, backend wait errors, incomplete serial reads and hive
+  restore failures are surfaced as failures after test diagnostics are
+  preserved. Strict mode fails on any retry even when the retry passes, and
+  `--iterations 0` is rejected.
+- **QEMU/VirtualBox lifecycle hardening.** `kill()` checks `try_wait`, exit
+  status and wait errors; VirtualBox `wait_timeout` treats a missing VM as an
+  unknown stop (failure) and `vm_poweroff` propagates `VBoxManage` failures.
+- Cleared all Clippy warnings (`-D warnings`) and added mocked tests for
+  campaign output/verdicts, strict retries, cleanup/DHCP failures and VM kill
+  paths.
+
 ## v0.8.2 (2026-12-28)
 
 ### Fixed

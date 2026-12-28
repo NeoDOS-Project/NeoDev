@@ -71,8 +71,21 @@ pub fn run(
     vmcfg.serial_file = Some(serial1.clone());
     let mut instance = backend_impl.start_headless(cfg, &vmcfg)?;
     let ready = wait_marker(&serial1, READY, timeout);
-    let _ = instance.kill();
-    ready.context("first boot did not reach DURABILITY READY")?;
+    let kill = instance.kill();
+    match (ready, kill) {
+        (Ok(()), Ok(())) => {}
+        (Err(e), Ok(())) => {
+            return Err(e.context("first boot did not reach DURABILITY READY"));
+        }
+        (Ok(()), Err(kill_err)) => {
+            return Err(kill_err.context("failed to stop first-boot VM after readiness"));
+        }
+        (Err(e), Err(kill_err)) => {
+            return Err(e.context(format!(
+                "first boot did not reach DURABILITY READY; also failed to stop VM: {kill_err:#}"
+            )));
+        }
+    }
     println!("  {} File written and flushed", "[✓]".bold().green());
     std::thread::sleep(Duration::from_secs(2));
 
@@ -83,10 +96,24 @@ pub fn run(
     let mut instance = backend_impl.start_headless(cfg, &vmcfg)?;
     let outcome = wait_marker(&serial2, PASS, timeout);
     let text = std::fs::read_to_string(&serial2).unwrap_or_default();
-    let _ = instance.kill();
+    let kill = instance.kill();
 
+    let mut failure: Option<anyhow::Error> = None;
     if text.contains(FAIL) {
-        bail!("durability probe failed after reset: {}", tail(&text));
+        failure = Some(anyhow::anyhow!(
+            "durability probe failed after reset: {}",
+            tail(&text)
+        ));
+    }
+    if let Err(kill_err) = kill {
+        let stop_err = kill_err.context("failed to stop second-boot VM after durability test");
+        failure = Some(match failure {
+            Some(previous) => previous.context(format!("also: {stop_err:#}")),
+            None => stop_err,
+        });
+    }
+    if let Some(err) = failure {
+        return Err(err);
     }
     outcome.context("second boot did not reach DURABILITY PASS")?;
     println!("  {} Content + deep fsck survived the reset", "[✓]".bold().green());
@@ -114,8 +141,15 @@ fn build_image(cfg: &Config, disc: &Discovery) -> Result<()> {
         let _ = std::fs::remove_file(&esp_image);
         Ok(())
     })();
-    image::restore_hive(cfg)?;
-    result
+    let restore = image::restore_hive(cfg);
+    match (result, restore) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(e)) => Err(e),
+        (Err(e), Ok(())) => Err(e),
+        (Err(build_err), Err(restore_err)) => Err(build_err.context(format!(
+            "also failed to restore the system hive: {restore_err:#}"
+        ))),
+    }
 }
 
 fn wait_marker(path: &std::path::Path, marker: &str, timeout: Duration) -> Result<()> {

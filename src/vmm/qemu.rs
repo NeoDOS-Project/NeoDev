@@ -35,7 +35,32 @@ impl VmInstance for QemuInstance {
         }
         Ok(None)
     }
-    fn kill(&mut self) -> Result<()> { let _ = self.child.kill(); let _ = self.child.wait(); Ok(()) }
+    fn kill(&mut self) -> Result<()> {
+        if self
+            .child
+            .try_wait()
+            .context("Failed to check QEMU process state")?
+            .is_some()
+        {
+            return Ok(());
+        }
+        if let Err(kill_err) = self.child.kill() {
+            // The process may have exited between try_wait() and kill().
+            if self
+                .child
+                .try_wait()
+                .context("Failed to re-check QEMU process state")?
+                .is_some()
+            {
+                return Ok(());
+            }
+            return Err(kill_err).context("Failed to kill QEMU process");
+        }
+        self.child
+            .wait()
+            .context("Failed to reap QEMU process after kill")?;
+        Ok(())
+    }
     fn pid(&self) -> Option<u32> { Some(self.child.id()) }
 }
 
@@ -323,8 +348,34 @@ fn qemu_test_debug_enabled() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{display_args, env_flag, select_cpu_model};
+    use super::{display_args, env_flag, select_cpu_model, QemuInstance};
     use crate::config::Resolution;
+    use crate::vmm::VmInstance;
+    use std::process::Command;
+    use std::time::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_accepts_already_exited_child() {
+        let child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let mut instance = QemuInstance {
+            child,
+            serial_file: None,
+        };
+        instance.kill().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_terminates_and_reaps_running_child() {
+        let child = Command::new("sh").args(["-c", "sleep 30"]).spawn().unwrap();
+        let mut instance = QemuInstance {
+            child,
+            serial_file: None,
+        };
+        instance.kill().unwrap();
+    }
 
     #[test]
     fn tcg_uses_skylake() {

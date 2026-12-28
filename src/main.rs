@@ -682,7 +682,6 @@ fn effective_headless(cli: Option<bool>, cfg: &config::Config, backend: &str) ->
 }
 
 #[allow(clippy::too_many_arguments)] // CLI dispatch: one flag per argument
-#[allow(clippy::too_many_arguments)]
 fn cmd_test(
     cfg: &config::Config,
     disc: &discovery::Discovery,
