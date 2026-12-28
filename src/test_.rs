@@ -5,9 +5,18 @@ use crate::vmm;
 use crate::vmm::{NetworkMode, StorageMode, VmConfig};
 use anyhow::Result;
 use colored::*;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-static SERIAL_LOG: &str = "/tmp/neodos_serial.log";
+static SERIAL_ATTEMPT: AtomicU32 = AtomicU32::new(0);
+
+fn new_serial_log(cfg: &Config, tag: &str) -> Result<PathBuf> {
+    let dir = cfg.neodos_root.join("target").join("neodev-test-logs");
+    std::fs::create_dir_all(&dir)?;
+    let n = SERIAL_ATTEMPT.fetch_add(1, Ordering::Relaxed) + 1;
+    Ok(dir.join(format!("{}-{:04}-{}.log", tag, n, std::process::id())))
+}
 
 pub struct TestOptions {
     pub storage: StorageMode,
@@ -23,6 +32,8 @@ pub struct TestOptions {
     /// dirty after a panic), so reusing the disk made runs order-dependent and
     /// turned a single bad boot into a cascade of unrelated failures.
     pub fresh_disk: bool,
+    /// Strict campaign mode: a retry (even if it later passes) is a failure.
+    pub strict: bool,
 }
 
 pub struct TestResult {
@@ -36,6 +47,13 @@ pub struct TestResult {
     pub probe_failures: Vec<String>,
     pub missing_probes: Vec<String>,
     pub skipped_probes: Vec<String>,
+    /// Any VM exit observed before the harness stopped it is unexpected:
+    /// there is no controlled guest shutdown protocol for `neodev test`.
+    pub unexpected_exit: Option<String>,
+    pub timed_out: bool,
+    pub stalled: bool,
+    pub retried: bool,
+    pub log_path: String,
 }
 
 impl TestResult {
@@ -47,14 +65,24 @@ impl TestResult {
             && self.panics.is_empty()
             && self.probe_failures.is_empty()
             && self.missing_probes.is_empty()
+            && self.unexpected_exit.is_none()
+            && !self.timed_out
+            && !self.stalled
     }
 }
 
 pub fn run_tests(cfg: &Config, disc: &Discovery, opts: &TestOptions) -> Result<TestResult> {
+    if opts.iterations == 0 {
+        anyhow::bail!("iterations must be >= 1");
+    }
     println!("{} NeoDOS Test Runner", "[*]".bold().cyan());
     println!("  Backend: {}", opts.backend);
+    if opts.strict {
+        println!("  Mode: strict (any retry/unexpected exit/timeout fails)");
+    }
     println!();
 
+    let mut last_result: Option<TestResult> = None;
     for iter in 1..=opts.iterations {
         if opts.iterations > 1 {
             println!("{} Iteration {}/{}", "[*]".bold().cyan(), iter, opts.iterations);
@@ -64,41 +92,66 @@ pub fn run_tests(cfg: &Config, disc: &Discovery, opts: &TestOptions) -> Result<T
             if opts.fresh_disk {
                 refresh_disk_image(cfg, disc)?;
             }
-            let result = run_single_test(cfg, opts)?;
+            let mut result = run_single_test(cfg, opts)?;
             if retry < opts.stall_retries && is_stall(&result) {
                 retry += 1;
                 println!(
-                    "{} Iteration {} stalled; retry {}/{}",
+                    "{} Iteration {} attempt {} stalled; retry {}/{} (log {})",
                     "[!]".bold().yellow(),
                     iter,
                     retry,
-                    opts.stall_retries
+                    retry,
+                    opts.stall_retries,
+                    result.log_path
                 );
                 continue;
+            }
+            if retry > 0 {
+                result.retried = true;
+                if opts.strict {
+                    result.panics.push(format!(
+                        "STRICT: attempt succeeded only after {} retr{}",
+                        retry,
+                        if retry == 1 { "y" } else { "ies" }
+                    ));
+                }
             }
             if iter < opts.iterations { println!(); }
             // Any failed iteration fails the whole invocation; never return only
             // the last iteration's PASS while an earlier one failed.
-            if !result.is_success() || iter == opts.iterations { return Ok(result); }
+            if !result.is_success() || iter == opts.iterations {
+                return Ok(result);
+            }
+            last_result = Some(result);
             break;
         }
     }
-    unreachable!()
+    match last_result {
+        Some(r) => Ok(r),
+        None => anyhow::bail!("test runner did not execute any iteration"),
+    }
 }
 
 /// A stall (no serial progress) is an emulator-timing artefact, not a test
 /// assertion: retrying a fresh boot is safe. Any other failure is returned to
 /// the caller unchanged.
 fn is_stall(result: &TestResult) -> bool {
-    result.panics.iter().any(|p| p.starts_with("STALL:"))
+    let has_stall = result.stalled || result.panics.iter().any(|p| p.starts_with("STALL:"));
+    has_stall
+        && result.unexpected_exit.is_none()
+        && !result.timed_out
+        && result.kernel_failed_tests.is_empty()
+        && result.probe_failures.is_empty()
+        && result.missing_probes.is_empty()
+        && result.panics.iter().all(|p| p.starts_with("STALL:"))
 }
 
 /// Rebuild the boot disk from the current build artifacts, with the test hive
 /// enabled, so each run starts from the same pristine filesystem.
 fn refresh_disk_image(cfg: &Config, disc: &Discovery) -> Result<()> {
     println!("{} Refreshing disk image from build artifacts...", "[*]".bold().cyan());
-    let _backup = image::generate_test_hive(cfg, false)?;
     let result = (|| -> Result<()> {
+        image::generate_test_hive(cfg, false)?;
         let (esp_size, neodos_size, blocks) = crate::resolve_image_sizes(cfg, None, None, None);
         let mut image_cfg = cfg.clone();
         image_cfg.esp_size_mb = esp_size;
@@ -118,13 +171,14 @@ fn refresh_disk_image(cfg: &Config, disc: &Discovery) -> Result<()> {
         let _ = std::fs::remove_file(&esp_image);
         Ok(())
     })();
-    image::restore_hive(cfg)?;
-    result
+    // Always restore the pristine hive, including when generation/build fails.
+    let restore = image::restore_hive(cfg);
+    result?;
+    restore
 }
 
 fn run_single_test(cfg: &Config, opts: &TestOptions) -> Result<TestResult> {
     let start = Instant::now();
-    let _ = std::fs::remove_file(SERIAL_LOG);
 
     let disk_image = cfg.neodos_root.join("disk_image.img");
     if !disk_image.exists() {
@@ -134,11 +188,12 @@ fn run_single_test(cfg: &Config, opts: &TestOptions) -> Result<TestResult> {
     let backend = vmm::create_backend(&opts.backend)?;
     backend.check_prerequisites(cfg)?;
 
-    let serial_path = std::path::PathBuf::from(SERIAL_LOG);
+    let serial_path = new_serial_log(cfg, "iter")?;
+    let _ = std::fs::remove_file(&serial_path);
     let vmcfg = VmConfig {
         name: "NeoDOS".into(), memory_mb: cfg.vm_memory_mb, cpus: cfg.vm_cpus,
         efi: true, disk_image: disk_image.clone(), disk_vdi: cfg.neodos_root.join("disk_image.vdi"),
-        serial_file: Some(serial_path), network: vmm::NetworkMode::User,
+        serial_file: Some(serial_path.clone()), network: vmm::NetworkMode::User,
         resolution: cfg.vm_resolution,
         headless: true, gdb: false, gdb_port: 1234, storage_mode: opts.storage,
         extra_disks: Vec::new(),
@@ -146,12 +201,18 @@ fn run_single_test(cfg: &Config, opts: &TestOptions) -> Result<TestResult> {
 
     let backend_ref: &dyn vmm::HypervisorBackend = backend.as_ref();
     let mut instance = backend_ref.start_headless(cfg, &vmcfg)
-        .unwrap_or_else(|e| panic!("Failed to start headless VM (backend: {}): {}\n\
-            Ensure the VM is properly created with 'neodev vm create --backend {}'", opts.backend, e, opts.backend));
+        .map_err(|e| anyhow::anyhow!(
+            "Failed to start headless VM (backend: {}): {}\n\
+             Ensure the VM is properly created with 'neodev vm create --backend {}'",
+            opts.backend, e, opts.backend
+        ))?;
 
     std::thread::sleep(Duration::from_secs(3));
-    let result = wait_for_test_completion(&mut instance, opts.timeout)?;
-    let _ = instance.kill();
+    let mut result = wait_for_test_completion(&mut instance, opts.timeout, &serial_path)?;
+    result.log_path = serial_path.display().to_string();
+    if let Err(e) = instance.kill() {
+        eprintln!("  {} Failed to stop VM after test: {}", "[!]".bold().yellow(), e);
+    }
 
     println!();
     print_test_result(&result, start.elapsed());
@@ -176,38 +237,31 @@ fn meaningful_lines(lines: &[String]) -> usize {
         .count()
 }
 
-fn wait_for_test_completion(instance: &mut Box<dyn vmm::VmInstance>, timeout_secs: u64) -> Result<TestResult> {
+fn wait_for_test_completion(
+    instance: &mut Box<dyn vmm::VmInstance>,
+    timeout_secs: u64,
+    serial_path: &Path,
+) -> Result<TestResult> {
     let stall = stall_timeout();
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let mut last_progress = Instant::now();
     let mut last_meaningful = 0usize;
     let mut stalled = false;
+    let mut timed_out = false;
+    let mut unexpected_exit: Option<String> = None;
     let mut output_lines: Vec<String> = vec![];
     let mut pending = String::new();
     let mut last_serial_len = 0u64;
-    while Instant::now() < deadline {
-        if let Some(exit_code) = instance.wait_timeout(Duration::from_millis(100))? {
+    let mut saw_all_complete = false;
+    let mut finished = false;
+
+    'outer: while Instant::now() < deadline {
+        if let Some(exit) = instance.wait_timeout(Duration::from_millis(100))? {
             flush_pending(&mut pending, &mut output_lines);
-            let result = analyze_results(&output_lines)?;
-            if result.kernel_count.is_some()
-                || output_lines.join("\n").contains("ALL_TESTS_COMPLETE")
-            {
-                return Ok(result);
-            }
-            return Ok(TestResult {
-                kernel_tests_passed: false,
-                kernel_count: None,
-                kernel_failed_count: None,
-                kernel_failed_tests: vec![],
-                command_tests_passed: false,
-                shell_tests_passed: false,
-                panics: vec![format!("VM exited early: code {}", exit_code)],
-                probe_failures: vec![],
-                missing_probes: vec![],
-                skipped_probes: vec![],
-            });
+            unexpected_exit = Some(format!("VM exited unexpectedly before test completion ({})", exit));
+            break;
         }
-        append_serial(&mut pending, &mut output_lines, &mut last_serial_len);
+        append_serial(&mut pending, &mut output_lines, &mut last_serial_len, serial_path);
         let meaningful = meaningful_lines(&output_lines);
         if meaningful > last_meaningful {
             last_meaningful = meaningful;
@@ -220,43 +274,65 @@ fn wait_for_test_completion(instance: &mut Box<dyn vmm::VmInstance>, timeout_sec
         if contains_any(&full_text, PANIC_MARKERS) {
             break;
         }
-        if full_text.contains("ALL_TESTS_COMPLETE") {
-            // Kernel tests are done; wait for the userland suites (cmdtest and
-            // shtest). Their localized completion markers and the shell prompt
-            // are reliable; "Shell detected!" is a host-side string and never
-            // appears in the guest serial.
-            while Instant::now() < deadline {
-                // Both userland suites reported, or the shell is already up.
+        if !saw_all_complete && output_lines.iter().any(|l| strip_ansi(l).trim() == "ALL_TESTS_COMPLETE") {
+            saw_all_complete = true;
+        }
+        if saw_all_complete {
+            // Wait for both localized userland suites (PASS/DONE markers).
+            // The shell prompt alone is never completion evidence.
+            loop {
                 if userland_suites_finished(&output_lines) {
-                    break;
+                    finished = true;
+                    break 'outer;
                 }
-                if instance.wait_timeout(Duration::from_millis(100))?.is_some() {
-                    break;
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    break 'outer;
+                }
+                match instance.wait_timeout(Duration::from_millis(100))? {
+                    Some(exit) => {
+                        flush_pending(&mut pending, &mut output_lines);
+                        unexpected_exit = Some(format!(
+                            "VM exited unexpectedly while waiting for userland tests ({})", exit
+                        ));
+                        break 'outer;
+                    }
+                    None => {}
                 }
                 std::thread::sleep(Duration::from_millis(300));
-                append_serial(&mut pending, &mut output_lines, &mut last_serial_len);
+                append_serial(&mut pending, &mut output_lines, &mut last_serial_len, serial_path);
                 let meaningful = meaningful_lines(&output_lines);
                 if meaningful > last_meaningful {
                     last_meaningful = meaningful;
                     last_progress = Instant::now();
                 } else if last_progress.elapsed() > stall {
                     stalled = true;
-                    break;
+                    break 'outer;
                 }
                 if contains_any(&output_lines.join("\n"), PANIC_MARKERS) {
-                    break;
+                    break 'outer;
                 }
             }
-            break;
         }
         std::thread::sleep(Duration::from_millis(300));
     }
+    if Instant::now() >= deadline && !finished && unexpected_exit.is_none() && !stalled {
+        timed_out = true;
+    }
     flush_pending(&mut pending, &mut output_lines);
     let mut result = analyze_results(&output_lines)?;
+    result.unexpected_exit = unexpected_exit;
+    result.stalled = stalled;
+    result.timed_out = timed_out && !finished;
     if stalled {
         result.panics.push(format!(
             "STALL: no serial progress for {}s (hung after the last line)",
             stall.as_secs()
+        ));
+    }
+    if result.timed_out && !stalled {
+        result.panics.push(format!(
+            "TIMEOUT: test session did not complete within {}s", timeout_secs
         ));
     }
     Ok(result)
@@ -366,26 +442,67 @@ const PROBE_FAIL_MARKERS: &[&str] = &[
     "[neoinit] splash fallback dismiss FAILED",
     "shell stop unconfirmed",
     "shell stop still unconfirmed",
+    "; stop unconfirmed",
+    "stop still unconfirmed",
+    "[TRUSTAUTH] FAIL",
+    "[TRUSTPERSIST] import FAILED",
+    "[ACL] FAIL",
+    "[I18N] FAIL",
+    "[FILE] FAIL",
+    "[SEEK] FAIL",
+    "[SUBST] FAIL",
+    "[USERWIN] FAIL",
+    "[PRIVSET] FAIL",
+    "[PATHSLASH] FAIL",
+    "[SMPKILL] FAIL",
+    "[USERLOCALE] FAIL",
+    "[LOCALEAUTH] FAIL",
+    "[TRUSTREPAIR] FAIL",
+    "[HTTPS] FAIL",
 ];
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| haystack.contains(n))
 }
 
+fn structured_marker_body(line: &str) -> &str {
+    let mut s = line.trim();
+    // Guest suites sometimes prefix the marker with a structured [TAG] token
+    // (for example "[CMDTEST] TODAS_LAS_PRUEBAS_SUPERADAS"). Strip only
+    // complete leading bracket tags; arbitrary text/prefixes never match.
+    while s.starts_with('[') {
+        if let Some(end) = s.find(']') {
+            s = s[end + 1..].trim_start();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn line_is_marker(line: &str, markers: &[&str]) -> bool {
+    let clean = strip_ansi(line);
+    let trimmed = clean.trim();
+    let body = structured_marker_body(trimmed);
+    markers.iter().any(|m| trimmed == *m || body == *m)
+}
+
+fn lines_have_marker(output_lines: &[String], markers: &[&str]) -> bool {
+    output_lines.iter().any(|l| line_is_marker(l, markers))
+}
+
 fn userland_suites_finished(output_lines: &[String]) -> bool {
-    let text = output_lines.join("\n");
-    let cmd_done = contains_any(&text, CMD_DONE_MARKERS);
-    let sh_done = contains_any(&text, SH_DONE_MARKERS);
-    // The prompt is printed after every userland test binary has exited.
-    let prompt = text.contains("C:\\>") || text.contains("Escriba AYUDA") || text.contains("Type HELP");
-    (cmd_done && sh_done) || prompt
+    // Prompt text is never evidence that suites ran; require both localized
+    // completion markers on their own lines.
+    lines_have_marker(output_lines, CMD_DONE_MARKERS)
+        && lines_have_marker(output_lines, SH_DONE_MARKERS)
 }
 
 /// Append the serial bytes read since `offset` to `output_lines`, keeping a
 /// partial last line in `pending`. Reading in 300 ms chunks used to split
 /// markers (and the kernel summary) across two `output_lines` entries.
-fn append_serial(pending: &mut String, output_lines: &mut Vec<String>, offset: &mut u64) {
-    if let Ok((data, new_offset)) = read_serial_since(*offset) {
+fn append_serial(pending: &mut String, output_lines: &mut Vec<String>, offset: &mut u64, path: &Path) {
+    if let Ok((data, new_offset)) = read_serial_since(path, *offset) {
         *offset = new_offset;
         pending.push_str(&data);
         while let Some(pos) = pending.find('\n') {
@@ -413,8 +530,7 @@ fn flush_pending(pending: &mut String, output_lines: &mut Vec<String>) {
 /// Read the serial log from `offset`. Returns the decoded chunk and the raw
 /// byte length consumed: `str::len()` after `from_utf8_lossy` can differ from
 /// the file bytes and would skip data on the next read.
-fn read_serial_since(offset: u64) -> Result<(String, u64)> {
-    let path = std::path::Path::new(SERIAL_LOG);
+fn read_serial_since(path: &Path, offset: u64) -> Result<(String, u64)> {
     if !path.exists() { return Ok((String::new(), offset)); }
     let data = std::fs::read(path)?;
     let len = data.len() as u64;
@@ -436,21 +552,32 @@ fn print_serial_line(line: &str, _state: &str) {
 }
 
 fn analyze_results(lines: &[String]) -> Result<TestResult> {
-    let full_text = lines.join("\n");
+    let clean_lines: Vec<String> = lines
+        .iter()
+        .map(|l| strip_ansi(l).trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let has_exact = |markers: &[&str]| -> bool {
+        lines_have_marker(&clean_lines, markers)
+    };
+
     let mut kernel_count = None;
     let mut kernel_failed_count = None;
     let mut kernel_failed_tests = Vec::new();
-    for line in lines {
-        let clean = strip_ansi(line).trim().to_string();
+    for clean in &clean_lines {
         if let Some(rest) = clean.strip_prefix("All ") {
             if let Some(passed) = rest.strip_suffix(" kernel tests passed.") {
-                kernel_count = passed.parse::<u32>().ok();
-                kernel_failed_count = Some(0);
+                if let Ok(n) = passed.parse::<u32>() {
+                    kernel_count = Some(n);
+                    kernel_failed_count = Some(0);
+                }
             }
-        } else if let Some(rest) = clean.strip_suffix(" failed.") {
-            if let Some((passed, failed)) = rest.split_once(" kernel tests passed, ") {
-                kernel_count = passed.parse::<u32>().ok();
-                kernel_failed_count = failed.parse::<u32>().ok();
+        } else if let Some(body) = clean.strip_suffix(" failed.") {
+            if let Some((passed, failed)) = body.split_once(" kernel tests passed, ") {
+                if let (Ok(p), Ok(f)) = (passed.parse::<u32>(), failed.parse::<u32>()) {
+                    kernel_count = Some(p);
+                    kernel_failed_count = Some(f);
+                }
             }
         }
         if let Some(test) = clean.strip_prefix("TEST ") {
@@ -459,36 +586,71 @@ fn analyze_results(lines: &[String]) -> Result<TestResult> {
             }
         }
     }
-    let kernel_ok = kernel_failed_count == Some(0)
-        || (kernel_failed_count.is_none()
-            && full_text.contains("ALL_TESTS_COMPLETE")
-            && kernel_failed_tests.is_empty());
+    let kernel_complete = clean_lines.iter().any(|l| l == "ALL_TESTS_COMPLETE");
+    // Explicit summary AND completion marker are both mandatory; a parsed
+    // count of 0 or a malformed summary is never success.
+    let kernel_ok = kernel_count.is_some_and(|n| n > 0)
+        && kernel_failed_count == Some(0)
+        && kernel_failed_tests.is_empty()
+        && kernel_complete;
 
-    // Command/Shell suites: a PASS marker alone is not enough; the localized
-    // completion marker must also be present and no failure marker may appear.
-    // The old prompt fallback fabricated success when a suite never ran.
-    let cmd_fail = contains_any(&full_text, CMD_FAIL_MARKERS);
-    let cmd_pass = contains_any(&full_text, CMD_PASS_MARKERS);
-    let cmd_done = contains_any(&full_text, CMD_DONE_MARKERS);
-    let sh_fail = contains_any(&full_text, SH_FAIL_MARKERS);
-    let sh_pass = contains_any(&full_text, SH_PASS_MARKERS);
-    let sh_done = contains_any(&full_text, SH_DONE_MARKERS);
+    // Command/Shell suites: exact localized PASS and DONE marker lines, no
+    // exact localized failure marker. Prompt text never counts.
+    let cmd_fail = has_exact(CMD_FAIL_MARKERS);
+    let cmd_pass = has_exact(CMD_PASS_MARKERS);
+    let cmd_done = has_exact(CMD_DONE_MARKERS);
+    let sh_fail = has_exact(SH_FAIL_MARKERS);
+    let sh_pass = has_exact(SH_PASS_MARKERS);
+    let sh_done = has_exact(SH_DONE_MARKERS);
     let cmd_ok = cmd_pass && cmd_done && !cmd_fail;
     let sh_ok = sh_pass && sh_done && !sh_fail;
 
     let mut panics = vec![];
     let mut probe_failures = vec![];
     let mut skipped_probes = vec![];
-    for line in lines {
-        let clean = strip_ansi(line);
+    for clean in &clean_lines {
         for kw in &["KERNEL PANIC", "DOUBLE FAULT", "GPF:", "panic!", "BUGCHECK"] {
-            if clean.contains(kw) { panics.push(clean.clone()); }
-        }
-        for kw in PROBE_FAIL_MARKERS {
             if clean.contains(kw) {
-                probe_failures.push(clean.clone());
+                panics.push(clean.clone());
                 break;
             }
+        }
+        let mut failed = false;
+        if let Some(rest) = clean.strip_prefix('[') {
+            if let Some((_tag, body)) = rest.split_once(']') {
+                let body = body.trim_start();
+                if body.starts_with("FAIL")
+                    || body.contains(" FAIL")
+                    || body.contains("FAILED")
+                    || body.starts_with("test not found or failed:")
+                    || body.starts_with("shell wait FAILED")
+                    || body.starts_with("shell close FAILED")
+                    || body.starts_with("shell terminate FAILED")
+                    || body.starts_with("shell reap wait FAILED")
+                    || body.starts_with("spawn FAILED")
+                    || body.starts_with("splash fallback dismiss FAILED")
+                    || body.contains("stop unconfirmed")
+                    || body.contains("stop still unconfirmed")
+                {
+                    if !body.starts_with("SKIP")
+                        && !body.to_ascii_lowercase().contains("skipped")
+                        && !body.starts_with("PASS")
+                    {
+                        failed = true;
+                    }
+                }
+            }
+        }
+        if !failed {
+            for kw in PROBE_FAIL_MARKERS {
+                if clean.starts_with(kw) {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if failed {
+            probe_failures.push(clean.clone());
         }
         if clean.contains(" SKIP") || clean.contains(" skipped") {
             skipped_probes.push(clean.clone());
@@ -496,7 +658,7 @@ fn analyze_results(lines: &[String]) -> Result<TestResult> {
     }
     let mut missing_probes = vec![];
     for probe in REQUIRED_PROBES {
-        let missing = probe.pass_markers.iter().any(|m| !full_text.contains(m));
+        let missing = probe.pass_markers.iter().any(|m| !clean_lines.iter().any(|l| l == m));
         if missing {
             missing_probes.push(probe.name.to_string());
         }
@@ -517,6 +679,11 @@ fn analyze_results(lines: &[String]) -> Result<TestResult> {
         probe_failures: unique_failures,
         missing_probes,
         skipped_probes,
+        unexpected_exit: None,
+        timed_out: false,
+        stalled: false,
+        retried: false,
+        log_path: String::new(),
     })
 }
 
@@ -539,8 +706,23 @@ fn print_test_result(result: &TestResult, elapsed: Duration) {
     else { println!("  {} Command tests FAILED or not run", "[INFO]".bold().yellow()); }
     if result.shell_tests_passed { println!("  {} Shell tests passed", "[PASS]".bold().green()); }
     else { println!("  {} Shell tests FAILED or not run", "[INFO]".bold().yellow()); }
+    if let Some(ref exit) = result.unexpected_exit {
+        println!(); println!("  {} Unexpected VM exit: {}", "[!]".bold().red(), exit);
+    }
+    if result.timed_out {
+        println!(); println!("  {} Test run TIMED OUT", "[!]".bold().red());
+    }
+    if result.stalled {
+        println!(); println!("  {} Test run STALLED (retryable in non-strict mode)", "[!]".bold().yellow());
+    }
+    if result.retried {
+        println!("  {} Succeeded after retry (strict mode fails this)", "[!]".bold().yellow());
+    }
+    if !result.log_path.is_empty() {
+        println!("  Serial log: {}", result.log_path);
+    }
     if !result.panics.is_empty() {
-        println!(); println!("  {} Panics detected:", "[!]".bold().red());
+        println!(); println!("  {} Panics/errors detected:", "[!]".bold().red());
         for p in &result.panics { println!("    {}", p); }
     }
     if !result.probe_failures.is_empty() {
@@ -570,10 +752,11 @@ pub fn run_dhcp_test(cfg: &Config, disc: &Discovery, backend: &str, timeout_secs
     println!("  Backend: {}", backend);
     println!();
 
-    let _ = std::fs::remove_file(SERIAL_LOG);
     if !cfg.neodos_root.join("disk_image.img").exists() {
         anyhow::bail!("disk_image.img not found. Run 'neodev build --image' first.");
     }
+    let serial_path = new_serial_log(cfg, "dhcp-bridge")?;
+    let _ = std::fs::remove_file(&serial_path);
 
     println!("  Generating test registry hive...");
     let result = (|| -> Result<()> {
@@ -587,12 +770,11 @@ pub fn run_dhcp_test(cfg: &Config, disc: &Discovery, backend: &str, timeout_secs
         let vbox_backend = vmm::create_backend(backend)?;
         vbox_backend.check_prerequisites(cfg)?;
 
-        let serial_path = std::path::PathBuf::from(SERIAL_LOG);
         let disk_image = cfg.neodos_root.join("disk_image.img");
         let vmcfg = VmConfig {
             name: "NeoDOS".into(), memory_mb: cfg.vm_memory_mb, cpus: cfg.vm_cpus,
             efi: true, disk_image: disk_image.clone(), disk_vdi: cfg.neodos_root.join("disk_image.vdi"),
-            serial_file: Some(serial_path), network: NetworkMode::Bridged,
+            serial_file: Some(serial_path.clone()), network: NetworkMode::Bridged,
             resolution: cfg.vm_resolution,
             headless: true, gdb: false, gdb_port: 1234, storage_mode: StorageMode::Ahci,
             extra_disks: Vec::new(),
@@ -603,13 +785,13 @@ pub fn run_dhcp_test(cfg: &Config, disc: &Discovery, backend: &str, timeout_secs
         let backend_ref: &dyn vmm::HypervisorBackend = vbox_backend.as_ref();
         let mut instance = backend_ref.start_headless(cfg, &vmcfg)?;
 
-        let result = wait_for_dhcp_result(&mut instance, timeout_secs, &start);
+        let result = wait_for_dhcp_result(&mut instance, timeout_secs, &start, &serial_path);
         let _ = instance.kill();
         result
     })();
     // Always restore the real hive, even if the image build or VM start failed.
-    let _ = image::restore_hive(cfg);
-    result
+    let restore = image::restore_hive(cfg);
+    result.and(restore.map_err(Into::into))
 }
 
 pub fn run_dhcp_test_qemu(cfg: &Config, disc: &Discovery, timeout_secs: u64) -> Result<()> {
@@ -618,10 +800,11 @@ pub fn run_dhcp_test_qemu(cfg: &Config, disc: &Discovery, timeout_secs: u64) -> 
     println!("  Network: user-mode (SLiRP)");
     println!();
 
-    let _ = std::fs::remove_file(SERIAL_LOG);
     if !cfg.neodos_root.join("disk_image.img").exists() {
         anyhow::bail!("disk_image.img not found. Run 'neodev build --image' first.");
     }
+    let serial_path = new_serial_log(cfg, "dhcp-qemu")?;
+    let _ = std::fs::remove_file(&serial_path);
 
     println!("  Generating test registry hive...");
     let result = (|| -> Result<()> {
@@ -635,12 +818,11 @@ pub fn run_dhcp_test_qemu(cfg: &Config, disc: &Discovery, timeout_secs: u64) -> 
         let backend = vmm::create_backend("qemu")?;
         backend.check_prerequisites(cfg)?;
 
-        let serial_path = std::path::PathBuf::from(SERIAL_LOG);
         let disk_image = cfg.neodos_root.join("disk_image.img");
         let vmcfg = VmConfig {
             name: "NeoDOS".into(), memory_mb: cfg.vm_memory_mb, cpus: cfg.vm_cpus,
             efi: true, disk_image: disk_image.clone(), disk_vdi: cfg.neodos_root.join("disk_image.vdi"),
-            serial_file: Some(serial_path), network: NetworkMode::User,
+            serial_file: Some(serial_path.clone()), network: NetworkMode::User,
             resolution: cfg.vm_resolution,
             headless: true, gdb: false, gdb_port: 1234, storage_mode: StorageMode::Ahci,
             extra_disks: Vec::new(),
@@ -650,13 +832,13 @@ pub fn run_dhcp_test_qemu(cfg: &Config, disc: &Discovery, timeout_secs: u64) -> 
         let backend_ref: &dyn vmm::HypervisorBackend = backend.as_ref();
         let mut instance = backend_ref.start_headless(cfg, &vmcfg)?;
 
-        let result = wait_for_dhcp_result(&mut instance, timeout_secs, &start);
+        let result = wait_for_dhcp_result(&mut instance, timeout_secs, &start, &serial_path);
         let _ = instance.kill();
         result
     })();
     // Always restore the real hive, even if the image build or VM start failed.
-    let _ = image::restore_hive(cfg);
-    result
+    let restore = image::restore_hive(cfg);
+    result.and(restore.map_err(Into::into))
 }
 
 /// Localized `dhcptest` markers. The guest locale selects the strings, so the
@@ -678,7 +860,11 @@ const DHCP_FAILED_MARKERS: &[&str] = &[
 ];
 
 fn contains_any_marker(text: &str, markers: &[&str]) -> bool {
-    markers.iter().any(|marker| text.contains(marker))
+    text.lines().any(|line| {
+        let clean = strip_ansi(line);
+        let trimmed = clean.trim();
+        markers.iter().any(|marker| trimmed == *marker)
+    })
 }
 
 fn dhcp_test_complete(text: &str) -> bool {
@@ -686,51 +872,109 @@ fn dhcp_test_complete(text: &str) -> bool {
 }
 
 fn dhcp_test_passed(text: &str) -> bool {
-    contains_any_marker(text, DHCP_PASSED_MARKERS)
+    contains_any_marker(text, DHCP_PASSED_MARKERS) && !contains_any_marker(text, DHCP_FAILED_MARKERS)
 }
 
-fn wait_for_dhcp_result(instance: &mut Box<dyn vmm::VmInstance>, timeout_secs: u64, start: &Instant) -> Result<()> {
+fn dhcp_test_failed(text: &str) -> bool {
+    contains_any_marker(text, DHCP_FAILED_MARKERS)
+}
+
+fn wait_for_dhcp_result(
+    instance: &mut Box<dyn vmm::VmInstance>,
+    timeout_secs: u64,
+    start: &Instant,
+    serial_path: &Path,
+) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let mut output_lines: Vec<String> = vec![];
+    let mut pending = String::new();
     let mut last_serial_len = 0u64;
     let mut dhcp_done = false;
     let mut dhcp_passed = false;
+    let mut dhcp_failed = false;
+    let mut unexpected_exit: Option<String> = None;
+    let mut timed_out = false;
 
     println!("  Waiting for DHCP test to complete...");
     std::thread::sleep(Duration::from_secs(3));
 
     while Instant::now() < deadline {
-        if let Some(exit_code) = instance.wait_timeout(Duration::from_millis(100))? {
-            println!("  {} VM exited early (code {})", "[!]".bold().red(), exit_code); break;
-        }
-        if let Ok((new_data, new_offset)) = read_serial_since(last_serial_len) {
+        if let Ok((new_data, new_offset)) = read_serial_since(serial_path, last_serial_len) {
             last_serial_len = new_offset;
-            for line in new_data.split('\n') {
-                let clean = strip_ansi(line);
-                if !clean.is_empty() { output_lines.push(clean.clone()); print_dhcp_serial_line(&clean); }
+            pending.push_str(&new_data);
+            while let Some(pos) = pending.find('\n') {
+                let raw: String = pending.drain(..=pos).collect();
+                let clean = strip_ansi(raw.trim_end_matches(['\r', '\n'])).trim().to_string();
+                if !clean.is_empty() {
+                    print_dhcp_serial_line(&clean);
+                    output_lines.push(clean);
+                }
             }
         }
         let full_text = output_lines.join("\n");
         if dhcp_test_complete(&full_text) {
             dhcp_done = true;
             dhcp_passed = dhcp_test_passed(&full_text);
-            println!("{} DHCP test {}", "[*]".bold().cyan(), if dhcp_passed { "PASSED" } else { "FAILED" });
+            dhcp_failed = dhcp_test_failed(&full_text);
+            break;
+        }
+        if dhcp_test_failed(&full_text) {
+            dhcp_failed = true;
+            break;
+        }
+        if let Some(exit) = instance.wait_timeout(Duration::from_millis(100))? {
+            flush_pending(&mut pending, &mut output_lines);
+            let full_text = output_lines.join("\n");
+            dhcp_done = dhcp_test_complete(&full_text);
+            dhcp_passed = dhcp_test_passed(&full_text);
+            dhcp_failed = dhcp_test_failed(&full_text);
+            if !dhcp_done {
+                unexpected_exit = Some(format!("VM exited before DHCP completion ({})", exit));
+            }
+            break;
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(300));
     }
+    flush_pending(&mut pending, &mut output_lines);
+    let full_text = output_lines.join("\n");
+    if !dhcp_done && dhcp_test_complete(&full_text) {
+        dhcp_done = true;
+        dhcp_passed = dhcp_test_passed(&full_text);
+        dhcp_failed = dhcp_test_failed(&full_text);
+    }
+    if !dhcp_failed {
+        dhcp_failed = dhcp_test_failed(&full_text);
+    }
+    if dhcp_done && !dhcp_test_passed(&full_text) {
+        dhcp_passed = false;
+    }
+    if Instant::now() >= deadline && !dhcp_done && unexpected_exit.is_none() {
+        timed_out = true;
+    }
 
     let elapsed = start.elapsed();
-    if !dhcp_done { println!("  {} DHCP test timed out after {:.0}s", "[!]".bold().red(), elapsed.as_secs_f64()); }
+    if timed_out {
+        println!("  {} DHCP test timed out after {:.0}s", "[!]".bold().red(), elapsed.as_secs_f64());
+    }
     println!();
     print_dhcp_test_result(&output_lines, dhcp_passed, dhcp_done, elapsed);
 
-    if !dhcp_done || !dhcp_passed {
+    if let Some(exit) = unexpected_exit {
+        anyhow::bail!("DHCP test failed: {}", exit);
+    }
+    if timed_out {
+        anyhow::bail!("DHCP test timed out after {:.0}s", elapsed.as_secs_f64());
+    }
+    if !dhcp_done || !dhcp_passed || dhcp_failed {
         anyhow::bail!(
-            "DHCP test {} (done={}, passed={})",
-            if !dhcp_done { "timed out" } else { "failed" },
+            "DHCP test failed (done={}, passed={}, failed={})",
             dhcp_done,
-            dhcp_passed
+            dhcp_passed,
+            dhcp_failed
         );
     }
     Ok(())
@@ -781,8 +1025,8 @@ fn strip_ansi(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{analyze_results, dhcp_test_complete, dhcp_test_passed, flush_pending, is_stall,
-                userland_suites_finished, TestResult};
+    use super::{analyze_results, dhcp_test_complete, dhcp_test_failed, dhcp_test_passed,
+                flush_pending, is_stall, userland_suites_finished, TestResult};
 
     fn result_with(panics: &[&str]) -> TestResult {
         TestResult {
@@ -796,7 +1040,19 @@ mod tests {
             probe_failures: Vec::new(),
             missing_probes: Vec::new(),
             skipped_probes: Vec::new(),
+            unexpected_exit: None,
+            timed_out: false,
+            stalled: false,
+            retried: false,
+            log_path: String::new(),
         }
+    }
+
+    fn valid_text() -> String {
+        format!(
+            "All 1479 kernel tests passed.\nALL_TESTS_COMPLETE\nALL_COMMAND_TESTS_PASSED\nCMDTEST_COMPLETE\nSHELL_TESTS_PASSED\nSHTEST_COMPLETE\n{}",
+            required_probe_markers()
+        )
     }
 
     /// All required guest probe PASS markers for tests focused on suite logic.
@@ -844,7 +1100,7 @@ mod tests {
             ("TODAS_LAS_PRUEBAS_SUPERADAS", "PRUEBAS_SHELL_SUPERADAS"),
             ("TOTES_LES_PROVES_SUPERADES", "PROVES_SHELL_SUPERADES"),
         ] {
-            let text = format!("All 1114 kernel tests passed.\n{cmd}\n{sh}\nCMDTEST_COMPLETE\nSHTEST_COMPLETE\n{}\n",
+            let text = format!("All 1114 kernel tests passed.\nALL_TESTS_COMPLETE\n{cmd}\n{sh}\nCMDTEST_COMPLETE\nSHTEST_COMPLETE\n{}\n",
                 required_probe_markers());
             let result = analyze_results(&lines(&text)).unwrap();
             assert!(result.command_tests_passed, "cmd marker: {cmd}");
@@ -854,21 +1110,22 @@ mod tests {
     }
 
     #[test]
-    fn completed_kernel_suite_without_summary_line_passes() {
-        // The summary line can be split across serial reads; the completion
-        // marker plus no known failures is enough.
+    fn completed_kernel_suite_without_summary_line_fails() {
+        // Completion marker alone is not evidence that the kernel suite passed.
         let result = analyze_results(&lines("ALL_TESTS_COMPLETE")).unwrap();
-        assert!(result.kernel_tests_passed);
+        assert!(!result.kernel_tests_passed);
     }
 
     #[test]
-    fn userland_finish_requires_both_markers_or_prompt() {
+    fn userland_finish_requires_both_completion_markers_not_prompt() {
         let both = lines("PRUEBA_CMDTEST_COMPLETADA\nPRUEBA_SHTEST_COMPLETADA");
         assert!(userland_suites_finished(&both));
         let only_cmd = lines("PRUEBA_CMDTEST_COMPLETADA");
         assert!(!userland_suites_finished(&only_cmd));
         let prompt = lines("C:\\>");
-        assert!(userland_suites_finished(&prompt));
+        assert!(!userland_suites_finished(&prompt));
+        let prompt_help = lines("Escriba AYUDA");
+        assert!(!userland_suites_finished(&prompt_help));
     }
 
     #[test]
@@ -898,11 +1155,90 @@ mod tests {
     }
 
     #[test]
-    fn parses_all_passed_summary() {
-        let result = analyze_results(&["All 685 kernel tests passed.".into()]).unwrap();
+    fn parses_all_passed_summary_with_completion_marker() {
+        let result = analyze_results(&[
+            "All 685 kernel tests passed.".into(),
+            "ALL_TESTS_COMPLETE".into(),
+        ]).unwrap();
         assert!(result.kernel_tests_passed);
         assert_eq!(result.kernel_count, Some(685));
         assert_eq!(result.kernel_failed_count, Some(0));
+    }
+
+    #[test]
+    fn kernel_requires_both_summary_and_completion_marker() {
+        let no_complete = analyze_results(&["All 685 kernel tests passed.".into()]).unwrap();
+        assert!(!no_complete.kernel_tests_passed);
+        let no_summary = analyze_results(&["ALL_TESTS_COMPLETE".into()]).unwrap();
+        assert!(!no_summary.kernel_tests_passed);
+        for bad in [
+            "All bogus kernel tests passed.",
+            "All 0 kernel tests passed.",
+            "All -1 kernel tests passed.",
+        ] {
+            let r = analyze_results(&[bad.into(), "ALL_TESTS_COMPLETE".into()]).unwrap();
+            assert!(!r.kernel_tests_passed, "accepted bad summary: {bad}");
+        }
+        let failed_line = analyze_results(&[
+            "TEST thing ... FAIL: assertion failed".into(),
+            "All 5 kernel tests passed.".into(),
+            "ALL_TESTS_COMPLETE".into(),
+        ]).unwrap();
+        assert!(!failed_line.kernel_tests_passed);
+    }
+
+    #[test]
+    fn suite_markers_accept_structured_tag_prefix_only() {
+        let text = "All 5 kernel tests passed.\nALL_TESTS_COMPLETE\n\
+                    [CMDTEST] TODAS_LAS_PRUEBAS_SUPERADAS\n\
+                    PRUEBA_CMDTEST_COMPLETADA\n\
+                    SHELL_TESTS_PASSED\nSHTEST_COMPLETE\n";
+        let mut full = format!("{}{}", text, required_probe_markers());
+        let r = analyze_results(&lines(&full)).unwrap();
+        assert!(r.command_tests_passed);
+        assert!(r.shell_tests_passed);
+        full.push_str("[CMDTEST] NOT_TODAS_LAS_PRUEBAS_SUPERADAS\n");
+        let r = analyze_results(&lines(&full)).unwrap();
+        assert!(r.command_tests_passed, "suffix noise must not break an exact marker line");
+        let bad = "All 5 kernel tests passed.\nALL_TESTS_COMPLETE\n\
+                   [CMDTEST] TODO TODAS_LAS_PRUEBAS_SUPERADAS\n";
+        let r = analyze_results(&lines(bad)).unwrap();
+        assert!(!r.command_tests_passed);
+    }
+
+    #[test]
+    fn structured_markers_require_whole_lines() {
+        let mut text = valid_text();
+        // Prefix/suffix noise must not satisfy markers.
+        text.push_str("NOT_ALL_COMMAND_TESTS_PASSED\n[PACK] PASS manifest/signature/install/corrupt/traversal extra\n");
+        let result = analyze_results(&lines(&text)).unwrap();
+        assert!(result.is_success(), "duplicate valid markers still present: {:?}", result.missing_probes);
+        let mut broken = valid_text().replace(
+            "[PACK] PASS manifest/signature/install/corrupt/traversal",
+            "NOTE [PACK] PASS manifest/signature/install/corrupt/traversal",
+        );
+        broken.push_str("CMDTEST_COMPLETE_EXTRA\n");
+        let result = analyze_results(&lines(&broken)).unwrap();
+        assert!(result.missing_probes.iter().any(|p| p == "PACK"));
+        assert!(!result.is_success());
+        let result = analyze_results(&lines("All 5 kernel tests passed.\nALL_TESTS_COMPLETE_NOTE\n")).unwrap();
+        assert!(!result.kernel_tests_passed);
+    }
+
+    #[test]
+    fn timeout_unexpected_exit_stall_and_retry_are_never_success() {
+        let base = analyze_results(&lines(&valid_text())).unwrap();
+        assert!(base.is_success());
+        let mut r = analyze_results(&lines(&valid_text())).unwrap();
+        r.unexpected_exit = Some("VM exited unexpectedly (exited with code 0)".into());
+        assert!(!r.is_success());
+        let mut r = analyze_results(&lines(&valid_text())).unwrap();
+        r.timed_out = true;
+        assert!(!r.is_success());
+        let mut r = analyze_results(&lines(&valid_text())).unwrap();
+        r.stalled = true;
+        assert!(!r.is_success());
+        assert!(is_stall(&r));
     }
 
     #[test]
@@ -965,16 +1301,37 @@ mod tests {
 
     #[test]
     fn missing_required_probe_marker_fails_overall() {
-        let text = "All 1479 kernel tests passed.\nALL_COMMAND_TESTS_PASSED\nCMDTEST_COMPLETE\nSHELL_TESTS_PASSED\nSHTEST_COMPLETE\n[netsrv] PASS\n";
+        let text = "All 1479 kernel tests passed.\nALL_TESTS_COMPLETE\nALL_COMMAND_TESTS_PASSED\nCMDTEST_COMPLETE\nSHELL_TESTS_PASSED\nSHTEST_COMPLETE\n[netsrv] PASS\n";
         let result = analyze_results(&lines(text)).unwrap();
         assert!(result.missing_probes.iter().any(|p| p == "PACK"));
         assert!(!result.is_success());
     }
 
     #[test]
+    fn dhcp_requires_exact_pass_and_rejects_failure_lines() {
+        assert!(dhcp_test_complete("DHCPTEST_COMPLETE"));
+        assert!(dhcp_test_passed("DHCPTEST_PASSED"));
+        assert!(!dhcp_test_passed("[DHCPTEST] DHCPTEST_PASSED"));
+        assert!(dhcp_test_failed("DHCPTEST_FAILED"));
+        assert!(!dhcp_test_passed("DHCPTEST_PASSED\nDHCPTEST_FAILED"));
+    }
+
+    #[test]
+    fn stall_with_other_failures_is_not_retryable() {
+        let mut r = result_with(&["STALL: no serial progress"]);
+        r.probe_failures.push("[PACK] FAIL install write".into());
+        assert!(!is_stall(&r));
+        let mut r = result_with(&["STALL: no serial progress"]);
+        r.unexpected_exit = Some("VM exited unexpectedly".into());
+        assert!(!is_stall(&r));
+        let r = result_with(&["STALL: no serial progress", "KERNEL PANIC"]);
+        assert!(!is_stall(&r));
+    }
+
+    #[test]
     fn all_required_probes_and_suites_succeed_and_skips_are_reported() {
         let text = format!(
-            "All 1479 kernel tests passed.\nALL_COMMAND_TESTS_PASSED\nCMDTEST_COMPLETE\nSHELL_TESTS_PASSED\nSHTEST_COMPLETE\n{}[HTTPS-CA] SKIP no server\n",
+            "All 1479 kernel tests passed.\nALL_TESTS_COMPLETE\nALL_COMMAND_TESTS_PASSED\nCMDTEST_COMPLETE\nSHELL_TESTS_PASSED\nSHTEST_COMPLETE\n{}[HTTPS-CA] SKIP no server\n",
             required_probe_markers()
         );
         let result = analyze_results(&lines(&text)).unwrap();

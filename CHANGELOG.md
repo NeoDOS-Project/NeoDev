@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.8.2 (2026-12-28)
+
+### Fixed
+
+- **Strict exit, timeout and marker validation.** Any unexpected VM exit
+  (including exit code 0 before the harness stops the VM) fails the run; POSIX
+  signals and VirtualBox's unknown stop status are preserved instead of being
+  reported as success. Timeout and stall states are explicit and can never be
+  hidden by otherwise complete PASS markers.
+- **Kernel evidence requires both summary and completion.** `ALL_TESTS_COMPLETE`
+  without a parsed positive summary, a summary without the completion marker,
+  malformed or zero summaries, and failed kernel test lines all fail closed.
+  Command/Shell and probe markers are matched as exact structured lines rather
+  than substrings, and the prompt never substitutes for completion markers.
+- **Campaign diagnostics and strict mode.** `--strict` fails on any retry even
+  if the retry passes; `--iterations 0` is rejected. Each attempt gets a unique
+  serial log under `target/neodev-test-logs/` plus a unique QEMU stderr log,
+  and retry/success-after-retry outcomes are reported separately.
+- **DHCP and hive isolation.** DHCP validates PASS+COMPLETE with no FAIL marker,
+  handles split serial lines, reports unexpected exit/timeout explicitly and
+  restores the original hive even on image/build errors; hive backups are never
+  overwritten by an already-mutated test hive.
+- Added parser regression tests for exit/timeout/stall/retry fields, exact
+  marker matching, kernel summary/completion coupling, predictive skip vs
+  failure, and DHCP PASS+FAIL rejection.
+
 ## v0.8.1 (2026-12-28)
 
 ### Fixed

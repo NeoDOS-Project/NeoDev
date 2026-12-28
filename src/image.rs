@@ -1140,7 +1140,9 @@ pub fn generate_test_hive(cfg: &Config, enable_network_test: bool) -> Result<Pat
     let orig = cfg.neodos_root.join("data").join("system.hiv");
     let backup = cfg.neodos_root.join("data").join("system.hiv.bak");
 
-    if orig.exists() { std::fs::copy(&orig, &backup)?; }
+    // Preserve an existing backup from a previously interrupted run; never
+    // overwrite it with an already-mutated test hive.
+    if orig.exists() && !backup.exists() { std::fs::copy(&orig, &backup)?; }
 
     let mut cmd = Command::new(&gen_hiv);
     cmd.arg(&orig).arg("--enable-tests");
@@ -1160,7 +1162,9 @@ pub fn generate_durability_hive(cfg: &Config) -> Result<PathBuf> {
     let gen_hiv = cfg.neodos_root.join("tools").join("gen-hiv").join("target").join("release").join("gen-hiv");
     let orig = cfg.neodos_root.join("data").join("system.hiv");
     let backup = cfg.neodos_root.join("data").join("system.hiv.bak");
-    if orig.exists() { std::fs::copy(&orig, &backup)?; }
+    // Preserve an existing backup from a previously interrupted run; never
+    // overwrite it with an already-mutated test hive.
+    if orig.exists() && !backup.exists() { std::fs::copy(&orig, &backup)?; }
     let status = Command::new(&gen_hiv)
         .arg(&orig)
         .arg("--enable-tests")
@@ -1178,7 +1182,9 @@ pub fn generate_neodisk_hive(cfg: &Config) -> Result<PathBuf> {
     let gen_hiv = cfg.neodos_root.join("tools").join("gen-hiv").join("target").join("release").join("gen-hiv");
     let orig = cfg.neodos_root.join("data").join("system.hiv");
     let backup = cfg.neodos_root.join("data").join("system.hiv.bak");
-    if orig.exists() { std::fs::copy(&orig, &backup)?; }
+    // Preserve an existing backup from a previously interrupted run; never
+    // overwrite it with an already-mutated test hive.
+    if orig.exists() && !backup.exists() { std::fs::copy(&orig, &backup)?; }
     let status = Command::new(&gen_hiv)
         .arg(&orig)
         .arg("--enable-tests")

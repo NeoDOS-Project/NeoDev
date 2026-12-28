@@ -222,13 +222,15 @@ impl VmInstance for PluginVmInstance {
         Some(Path::new(s))
     }
 
-    fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<i32>> {
+    fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<crate::vmm::VmExit>> {
         let vtable = unsafe { &*self.vtable };
         let wait_fn = vtable.wait_timeout.ok_or_else(|| {
             anyhow::anyhow!("Plugin instance does not support wait_timeout")
         })?;
         let rc = wait_fn(self.ctx, timeout.as_millis() as u64);
-        Ok(if rc < 0 { None } else { Some(rc) })
+        // Plugin ABI: negative means still running/timed out; non-negative
+        // is the real process exit code (including 0).
+        Ok(if rc < 0 { None } else { Some(crate::vmm::VmExit::Exited(rc)) })
     }
 
     fn kill(&mut self) -> Result<()> {

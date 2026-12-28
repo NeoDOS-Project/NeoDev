@@ -1,5 +1,5 @@
 use crate::config::{Config, Resolution};
-use crate::vmm::{HypervisorBackend, NetworkMode, StorageMode, VmConfig, VmInstance, VmStatus};
+use crate::vmm::{HypervisorBackend, NetworkMode, StorageMode, VmConfig, VmExit, VmInstance, VmStatus};
 use anyhow::{Context, Result};
 use colored::*;
 use std::path::Path;
@@ -16,10 +16,22 @@ struct QemuInstance {
 
 impl VmInstance for QemuInstance {
     fn serial_path(&self) -> Option<&Path> { self.serial_file.as_deref() }
-    fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<i32>> {
+    fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<VmExit>> {
+        use std::os::unix::process::ExitStatusExt;
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            match self.child.try_wait()? { Some(status) => return Ok(status.code()), None => std::thread::sleep(Duration::from_millis(100)) }
+            match self.child.try_wait()? {
+                Some(status) => {
+                    return Ok(Some(match status.code() {
+                        Some(code) => VmExit::Exited(code),
+                        None => match status.signal() {
+                            Some(sig) => VmExit::Signaled(sig),
+                            None => VmExit::StoppedUnknown,
+                        },
+                    }));
+                }
+                None => std::thread::sleep(Duration::from_millis(100)),
+            }
         }
         Ok(None)
     }
@@ -208,7 +220,11 @@ impl HypervisorBackend for QemuBackend {
         cmd.args(["-no-reboot"]);
         if let Some(ref serial_file) = vmcfg.serial_file { cmd.args(["-serial", &format!("file:{}", serial_file.display())]); }
 
-        let stderr_path = format!("/tmp/neodos-qemu-{}.stderr.log", std::process::id());
+        let unique = vmcfg.serial_file.as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("run");
+        let stderr_path = format!("/tmp/neodos-qemu-{}-{}.stderr.log", std::process::id(), unique);
         let stderr_file = std::fs::File::create(&stderr_path)
             .context("Failed to create QEMU test stderr log")?;
         let child = cmd.stdout(Stdio::null()).stderr(Stdio::from(stderr_file)).spawn().context("Failed to start QEMU")?;

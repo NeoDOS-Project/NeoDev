@@ -1,5 +1,5 @@
 use crate::config::{Config, Resolution};
-use crate::vmm::{HypervisorBackend, NetworkMode, VmConfig, VmInstance, VmStatus};
+use crate::vmm::{HypervisorBackend, NetworkMode, VmConfig, VmExit, VmInstance, VmStatus};
 use anyhow::{Context, Result};
 use colored::*;
 use std::path::{Path, PathBuf};
@@ -16,10 +16,18 @@ struct VBoxInstance {
 
 impl VmInstance for VBoxInstance {
     fn serial_path(&self) -> Option<&Path> { self.serial_file.as_deref() }
-    fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<i32>> {
+    fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<VmExit>> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            match vm_status(&self.vm_name)? { VmStatus::Running | VmStatus::Paused => std::thread::sleep(Duration::from_millis(500)), VmStatus::Stopped => return Ok(Some(0)), VmStatus::NotFound => return Ok(None) }
+            match vm_status(&self.vm_name)? {
+                VmStatus::Running | VmStatus::Paused => {
+                    std::thread::sleep(Duration::from_millis(500))
+                }
+                // VirtualBox does not expose a trustworthy guest exit code via
+                // status alone; never synthesize success (Some(0)).
+                VmStatus::Stopped => return Ok(Some(VmExit::StoppedUnknown)),
+                VmStatus::NotFound => return Ok(None),
+            }
         }
         Ok(None)
     }
