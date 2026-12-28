@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.8.1 (2026-12-28)
+
+### Fixed
+
+- **Structured test validation no longer reports false PASS.** Command and
+  NeoShell suites now require both localized PASS and completion markers; the
+  shell prompt no longer substitutes for missing markers. Required guest
+  probes (`NEMAUTH`, `NEMLOAD`, `PACK`, `AIO`, `STORAGE`, `NEODISK` self-test
+  and contract, `WAITTEST`, `TCPTEST`, `NETCLI`, `NETSRV`) must publish their
+  PASS markers and any probe failure line fails the overall result. Optional
+  skips are reported explicitly, iterations stop on any failed iteration, and
+  `neodev dhcp` returns a nonzero exit status on timeout or failure.
+
+
 ## v0.8.0 (2026-12-27)
 
 ### Added

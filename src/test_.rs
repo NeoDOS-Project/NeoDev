@@ -33,6 +33,21 @@ pub struct TestResult {
     pub command_tests_passed: bool,
     pub shell_tests_passed: bool,
     pub panics: Vec<String>,
+    pub probe_failures: Vec<String>,
+    pub missing_probes: Vec<String>,
+    pub skipped_probes: Vec<String>,
+}
+
+impl TestResult {
+    /// Single source of truth for CLI exit status and `OVERALL:` output.
+    pub fn is_success(&self) -> bool {
+        self.kernel_tests_passed
+            && self.command_tests_passed
+            && self.shell_tests_passed
+            && self.panics.is_empty()
+            && self.probe_failures.is_empty()
+            && self.missing_probes.is_empty()
+    }
 }
 
 pub fn run_tests(cfg: &Config, disc: &Discovery, opts: &TestOptions) -> Result<TestResult> {
@@ -62,7 +77,9 @@ pub fn run_tests(cfg: &Config, disc: &Discovery, opts: &TestOptions) -> Result<T
                 continue;
             }
             if iter < opts.iterations { println!(); }
-            if iter == opts.iterations || !result.kernel_tests_passed { return Ok(result); }
+            // Any failed iteration fails the whole invocation; never return only
+            // the last iteration's PASS while an earlier one failed.
+            if !result.is_success() || iter == opts.iterations { return Ok(result); }
             break;
         }
     }
@@ -185,6 +202,9 @@ fn wait_for_test_completion(instance: &mut Box<dyn vmm::VmInstance>, timeout_sec
                 command_tests_passed: false,
                 shell_tests_passed: false,
                 panics: vec![format!("VM exited early: code {}", exit_code)],
+                probe_failures: vec![],
+                missing_probes: vec![],
+                skipped_probes: vec![],
             });
         }
         append_serial(&mut pending, &mut output_lines, &mut last_serial_len);
@@ -283,6 +303,71 @@ const SH_DONE_MARKERS: &[&str] = &[
     "PROVA_SHTEST_COMPLETADA",
 ];
 
+struct RequiredProbe {
+    name: &'static str,
+    pass_markers: &'static [&'static str],
+}
+
+/// Required guest probes launched by NeoInit with the test hive enabled.
+/// Every marker must be present; absence is a failure, never an implicit pass.
+const REQUIRED_PROBES: &[RequiredProbe] = &[
+    RequiredProbe { name: "NEMAUTH", pass_markers: &[
+        "[NEMAUTH] PASS non-admin denied with EPERM",
+        "[NEMAUTH] PASS admin authorized (loader reached)",
+    ] },
+    RequiredProbe { name: "NEMLOAD", pass_markers: &[
+        "[NEMLOAD] PASS both malformed images rejected",
+    ] },
+    RequiredProbe { name: "PACK", pass_markers: &[
+        "[PACK] PASS manifest/signature/install/corrupt/traversal",
+    ] },
+    RequiredProbe { name: "AIO", pass_markers: &[
+        "[AIO] PASS async write/read/completion",
+    ] },
+    RequiredProbe { name: "STORAGE", pass_markers: &[
+        "[STORAGE] PASS disks/partitions/volumes/mounts",
+    ] },
+    RequiredProbe { name: "NEODISK selftest", pass_markers: &[
+        "[NEODISK] SELFTEST PASS",
+    ] },
+    RequiredProbe { name: "NEODISK contract", pass_markers: &[
+        "[NEODISK] CONTRACT PASS",
+    ] },
+    RequiredProbe { name: "WAITTEST", pass_markers: &[
+        "[WAITTEST] PASS",
+    ] },
+    RequiredProbe { name: "TCPTEST", pass_markers: &["[tcptest] PASS"] },
+    RequiredProbe { name: "NETCLI", pass_markers: &["[netcli] PASS"] },
+    RequiredProbe { name: "NETSRV", pass_markers: &["[netsrv] PASS"] },
+];
+
+const PROBE_FAIL_MARKERS: &[&str] = &[
+    "[PACK] FAIL",
+    "[AIO] FAIL",
+    "[STORAGE] FAIL",
+    "[WAITTEST] FAIL",
+    "[NEMAUTH] FAIL",
+    "[NEMLOAD] FAIL",
+    "[NEODISK] SELFTEST FAIL",
+    "[NEODISK] CONTRACT FAIL",
+    "[NEODISK] FORMATTEST FAIL",
+    "[NEODISK] SHELLTEST FAIL",
+    "[DUABILITY] FAIL",
+    "[DURABILITY] FAIL",
+    "[tcptest] FAIL",
+    "[netcli] FAIL",
+    "[netsrv] FAIL",
+    "DHCPTEST_FAILED",
+    "PRUEBA_DHCP_FALLADA",
+    "PROVA_DHCP_FALLADA",
+    "[neoinit] test not found or failed:",
+    "[neoinit] shell wait FAILED",
+    "[neoinit] spawn FAILED",
+    "[neoinit] splash fallback dismiss FAILED",
+    "shell stop unconfirmed",
+    "shell stop still unconfirmed",
+];
+
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| haystack.contains(n))
 }
@@ -378,28 +463,61 @@ fn analyze_results(lines: &[String]) -> Result<TestResult> {
         || (kernel_failed_count.is_none()
             && full_text.contains("ALL_TESTS_COMPLETE")
             && kernel_failed_tests.is_empty());
-    // Command/Shell suites emit localized markers (es-ES/ca-ES by default);
-    // relying on the English strings or on the shell prompt reported failures
-    // as passed. The prompt fallback only applies when no marker was captured
-    // at all (e.g. a minimal image without those binaries).
+
+    // Command/Shell suites: a PASS marker alone is not enough; the localized
+    // completion marker must also be present and no failure marker may appear.
+    // The old prompt fallback fabricated success when a suite never ran.
     let cmd_fail = contains_any(&full_text, CMD_FAIL_MARKERS);
-    let cmd_pass = !cmd_fail && contains_any(&full_text, CMD_PASS_MARKERS);
+    let cmd_pass = contains_any(&full_text, CMD_PASS_MARKERS);
+    let cmd_done = contains_any(&full_text, CMD_DONE_MARKERS);
     let sh_fail = contains_any(&full_text, SH_FAIL_MARKERS);
-    let sh_pass = !sh_fail && contains_any(&full_text, SH_PASS_MARKERS);
-    let has_shell = full_text.contains("C:\\>")
-        || full_text.contains("Escriba AYUDA")
-        || full_text.contains("Type HELP")
-        || full_text.contains("Shell detected!");
-    let cmd_ok = if cmd_fail { false } else if cmd_pass { true } else { kernel_ok && has_shell };
-    let sh_ok = if sh_fail { false } else if sh_pass { true } else { kernel_ok && has_shell };
+    let sh_pass = contains_any(&full_text, SH_PASS_MARKERS);
+    let sh_done = contains_any(&full_text, SH_DONE_MARKERS);
+    let cmd_ok = cmd_pass && cmd_done && !cmd_fail;
+    let sh_ok = sh_pass && sh_done && !sh_fail;
+
     let mut panics = vec![];
+    let mut probe_failures = vec![];
+    let mut skipped_probes = vec![];
     for line in lines {
         let clean = strip_ansi(line);
         for kw in &["KERNEL PANIC", "DOUBLE FAULT", "GPF:", "panic!", "BUGCHECK"] {
             if clean.contains(kw) { panics.push(clean.clone()); }
         }
+        for kw in PROBE_FAIL_MARKERS {
+            if clean.contains(kw) {
+                probe_failures.push(clean.clone());
+                break;
+            }
+        }
+        if clean.contains(" SKIP") || clean.contains(" skipped") {
+            skipped_probes.push(clean.clone());
+        }
     }
-    Ok(TestResult { kernel_tests_passed: kernel_ok, kernel_count, kernel_failed_count, kernel_failed_tests, command_tests_passed: cmd_ok, shell_tests_passed: sh_ok, panics })
+    let mut missing_probes = vec![];
+    for probe in REQUIRED_PROBES {
+        let missing = probe.pass_markers.iter().any(|m| !full_text.contains(m));
+        if missing {
+            missing_probes.push(probe.name.to_string());
+        }
+    }
+    // De-duplicate failure lines while keeping first occurrence order.
+    let mut unique_failures = Vec::new();
+    for p in probe_failures {
+        if !unique_failures.contains(&p) { unique_failures.push(p); }
+    }
+    Ok(TestResult {
+        kernel_tests_passed: kernel_ok,
+        kernel_count,
+        kernel_failed_count,
+        kernel_failed_tests,
+        command_tests_passed: cmd_ok,
+        shell_tests_passed: sh_ok,
+        panics,
+        probe_failures: unique_failures,
+        missing_probes,
+        skipped_probes,
+    })
 }
 
 fn print_test_result(result: &TestResult, elapsed: Duration) {
@@ -425,11 +543,20 @@ fn print_test_result(result: &TestResult, elapsed: Duration) {
         println!(); println!("  {} Panics detected:", "[!]".bold().red());
         for p in &result.panics { println!("    {}", p); }
     }
+    if !result.probe_failures.is_empty() {
+        println!(); println!("  {} Guest probe failures:", "[!]".bold().red());
+        for p in &result.probe_failures { println!("    {}", p); }
+    }
+    if !result.missing_probes.is_empty() {
+        println!(); println!("  {} Missing required probes:", "[!]".bold().red());
+        for p in &result.missing_probes { println!("    {}", p); }
+    }
+    if !result.skipped_probes.is_empty() {
+        println!(); println!("  {} Skipped optional probes:", "[*]".bold().yellow());
+        for p in &result.skipped_probes { println!("    {}", p); }
+    }
     println!();
-    let overall_ok = result.kernel_tests_passed
-        && result.command_tests_passed
-        && result.shell_tests_passed
-        && result.panics.is_empty();
+    let overall_ok = result.is_success();
     if overall_ok { println!("{} OVERALL: PASSED", "[✓]".bold().green()); }
     else { println!("{} OVERALL: FAILED", "[✗]".bold().red()); }
     println!("  Duration: {:.1}s", elapsed.as_secs_f64());
@@ -598,6 +725,14 @@ fn wait_for_dhcp_result(instance: &mut Box<dyn vmm::VmInstance>, timeout_secs: u
     println!();
     print_dhcp_test_result(&output_lines, dhcp_passed, dhcp_done, elapsed);
 
+    if !dhcp_done || !dhcp_passed {
+        anyhow::bail!(
+            "DHCP test {} (done={}, passed={})",
+            if !dhcp_done { "timed out" } else { "failed" },
+            dhcp_done,
+            dhcp_passed
+        );
+    }
     Ok(())
 }
 
@@ -658,7 +793,18 @@ mod tests {
             command_tests_passed: false,
             shell_tests_passed: false,
             panics: panics.iter().map(|p| p.to_string()).collect(),
+            probe_failures: Vec::new(),
+            missing_probes: Vec::new(),
+            skipped_probes: Vec::new(),
         }
+    }
+
+    /// All required guest probe PASS markers for tests focused on suite logic.
+    fn required_probe_markers() -> String {
+        super::REQUIRED_PROBES.iter()
+            .flat_map(|p| p.pass_markers.iter())
+            .map(|m| format!("{}\n", m))
+            .collect()
     }
 
     #[test]
@@ -698,10 +844,12 @@ mod tests {
             ("TODAS_LAS_PRUEBAS_SUPERADAS", "PRUEBAS_SHELL_SUPERADAS"),
             ("TOTES_LES_PROVES_SUPERADES", "PROVES_SHELL_SUPERADES"),
         ] {
-            let text = format!("All 1114 kernel tests passed.\n{cmd}\n{sh}\n");
+            let text = format!("All 1114 kernel tests passed.\n{cmd}\n{sh}\nCMDTEST_COMPLETE\nSHTEST_COMPLETE\n{}\n",
+                required_probe_markers());
             let result = analyze_results(&lines(&text)).unwrap();
             assert!(result.command_tests_passed, "cmd marker: {cmd}");
             assert!(result.shell_tests_passed, "sh marker: {sh}");
+            assert!(result.missing_probes.is_empty());
         }
     }
 
@@ -773,5 +921,64 @@ mod tests {
         let result = analyze_results(&["expected message: FAIL is not a test result".into()]).unwrap();
         assert!(!result.kernel_tests_passed);
         assert!(result.kernel_failed_tests.is_empty());
+    }
+
+    #[test]
+    fn prompt_without_suite_markers_does_not_pass() {
+        let result = analyze_results(&lines("All 1479 kernel tests passed.\nC:\\>")).unwrap();
+        assert!(!result.command_tests_passed);
+        assert!(!result.shell_tests_passed);
+        assert!(!result.is_success());
+    }
+
+    #[test]
+    fn pass_marker_without_completion_marker_is_not_success() {
+        let text = format!("All 1479 kernel tests passed.\nALL_COMMAND_TESTS_PASSED\nSHELL_TESTS_PASSED\n{}", required_probe_markers());
+        let result = analyze_results(&lines(&text)).unwrap();
+        assert!(!result.command_tests_passed);
+        assert!(!result.shell_tests_passed);
+        assert!(!result.is_success());
+    }
+
+    #[test]
+    fn probe_failures_fail_overall_even_with_suite_markers() {
+        for failure in [
+            "[PACK] FAIL install write",
+            "[AIO] FAIL read-completion",
+            "[STORAGE] FAIL mounts",
+            "[WAITTEST] FAIL",
+            "[neoinit] test not found or failed: PACKTEST",
+            "[neoinit] shell wait FAILED",
+            "[tcptest] FAIL",
+        ] {
+            let mut text = format!(
+                "All 1479 kernel tests passed.\nALL_COMMAND_TESTS_PASSED\nCMDTEST_COMPLETE\nSHELL_TESTS_PASSED\nSHTEST_COMPLETE\n{}",
+                required_probe_markers()
+            );
+            text.push_str(failure);
+            text.push('\n');
+            let result = analyze_results(&lines(&text)).unwrap();
+            assert!(!result.probe_failures.is_empty(), "failure not detected: {failure}");
+            assert!(!result.is_success(), "overall passed despite: {failure}");
+        }
+    }
+
+    #[test]
+    fn missing_required_probe_marker_fails_overall() {
+        let text = "All 1479 kernel tests passed.\nALL_COMMAND_TESTS_PASSED\nCMDTEST_COMPLETE\nSHELL_TESTS_PASSED\nSHTEST_COMPLETE\n[netsrv] PASS\n";
+        let result = analyze_results(&lines(text)).unwrap();
+        assert!(result.missing_probes.iter().any(|p| p == "PACK"));
+        assert!(!result.is_success());
+    }
+
+    #[test]
+    fn all_required_probes_and_suites_succeed_and_skips_are_reported() {
+        let text = format!(
+            "All 1479 kernel tests passed.\nALL_COMMAND_TESTS_PASSED\nCMDTEST_COMPLETE\nSHELL_TESTS_PASSED\nSHTEST_COMPLETE\n{}[HTTPS-CA] SKIP no server\n",
+            required_probe_markers()
+        );
+        let result = analyze_results(&lines(&text)).unwrap();
+        assert!(result.is_success(), "unexpected failure: missing={:?} probes={:?}", result.missing_probes, result.probe_failures);
+        assert_eq!(result.skipped_probes.len(), 1);
     }
 }
