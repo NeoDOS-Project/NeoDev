@@ -17,9 +17,14 @@
 - **QEMU/VirtualBox lifecycle hardening.** `kill()` checks `try_wait`, exit
   status and wait errors; VirtualBox `wait_timeout` treats a missing VM as an
   unknown stop (failure) and `vm_poweroff` propagates `VBoxManage` failures.
+- **All-vCPU diagnostics on failures.** QEMU headless test instances expose a
+  per-run diagnostic HMP socket; failed/stalled/timed-out attempts capture
+  `info cpus` and `info registers -a` for every vCPU before the VM is killed,
+  preserve the cleaned dump in the attempt result and retained failure
+  diagnostics, and include it in wait errors.
 - Cleared all Clippy warnings (`-D warnings`) and added mocked tests for
-  campaign output/verdicts, strict retries, cleanup/DHCP failures and VM kill
-  paths.
+  campaign output/verdicts, strict retries, cleanup/DHCP failures, VM kill
+  paths, HMP capture cleaning and all-vCPU diagnostic rendering.
 
 ## v0.8.2 (2026-12-28)
 

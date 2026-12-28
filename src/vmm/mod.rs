@@ -63,6 +63,11 @@ pub trait VmInstance: Send {
     fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<VmExit>>;
     fn kill(&mut self) -> Result<()>;
     fn pid(&self) -> Option<u32>;
+    /// Best-effort diagnostics captured while the VM is still alive after a
+    /// failure (QEMU returns `info cpus` + `info registers -a` for all vCPUs).
+    fn capture_diagnostics(&self) -> Result<String> {
+        Ok(String::new())
+    }
 }
 
 pub trait HypervisorBackend: Send + Sync {

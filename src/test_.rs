@@ -59,6 +59,8 @@ pub struct TestResult {
     pub cleanup_failure: Option<String>,
     pub strict_violation: Option<String>,
     pub retried: bool,
+    /// All-vCPU diagnostic state captured before the VM was stopped on failure.
+    pub vm_state: Option<String>,
     pub log_path: String,
 }
 
@@ -352,7 +354,25 @@ fn run_single_test(cfg: &Config, opts: &TestOptions, iteration: u32, attempt: u3
 
     std::thread::sleep(Duration::from_secs(3));
     let wait_result = wait_for_test_completion(instance.as_mut(), opts.timeout, &serial_path);
-    let result = finish_attempt_after_wait(instance.as_mut(), wait_result, &serial_path)?;
+    let failure_capture = match &wait_result {
+        Ok(result) if result.is_success() => None,
+        _ => Some(match instance.capture_diagnostics() {
+            Ok(state) if !state.trim().is_empty() => state,
+            Ok(_) => "diagnostic monitor returned no state".to_string(),
+            Err(e) => format!("failed to capture VM diagnostics: {e:#}"),
+        }),
+    };
+    let finished = finish_attempt_after_wait(instance.as_mut(), wait_result, &serial_path);
+    let mut result = match finished {
+        Ok(result) => result,
+        Err(err) => {
+            return Err(match failure_capture {
+                Some(state) => err.context(format!("VM state captured before failure:\n{state}")),
+                None => err,
+            });
+        }
+    };
+    result.vm_state = failure_capture;
     Ok(AttemptResult {
         iteration,
         attempt,
@@ -846,6 +866,7 @@ fn analyze_results(lines: &[String]) -> Result<TestResult> {
         cleanup_failure: None,
         strict_violation: None,
         retried: false,
+        vm_state: None,
         log_path: String::new(),
     })
 }
@@ -919,6 +940,12 @@ fn render_attempt_result(attempt: &AttemptResult) -> String {
     }
     if !result.log_path.is_empty() {
         let _ = writeln!(&mut out, "  Serial log: {}", result.log_path);
+    }
+    if let Some(ref state) = result.vm_state {
+        let _ = writeln!(&mut out, "  {} VM state (all vCPUs) captured at failure:", "[!]".bold().yellow());
+        for line in state.lines() {
+            let _ = writeln!(&mut out, "    {}", line);
+        }
     }
     if !result.panics.is_empty() {
         let _ = writeln!(&mut out, "  {} Panics detected:", "[!]".bold().red());
@@ -1026,6 +1053,9 @@ fn render_campaign_result(campaign: &CampaignResult) -> String {
             }
             if let Some(ref cleanup) = result.cleanup_failure {
                 let _ = writeln!(&mut out, "      cleanup failure: {}", cleanup);
+            }
+            if result.vm_state.is_some() {
+                let _ = writeln!(&mut out, "      VM state captured in attempt output");
             }
             for p in &result.panics {
                 let _ = writeln!(&mut out, "      panic: {}", p);
@@ -1498,7 +1528,7 @@ mod tests {
     use super::{
         analyze_results, apply_dhcp_cleanup, dhcp_test_complete, dhcp_test_failed,
         dhcp_test_passed, finish_attempt_after_wait, flush_pending, is_stall, merge_with_restore,
-        render_dhcp_test_result, run_campaign_with_writer, userland_suites_finished,
+        render_attempt_result, render_dhcp_test_result, run_campaign_with_writer, userland_suites_finished,
         wait_for_dhcp_result_with, wait_for_test_completion, AttemptResult, DhcpVerdict,
         TestOptions, TestResult,
     };
@@ -1527,6 +1557,7 @@ mod tests {
             cleanup_failure: None,
             strict_violation: None,
             retried: false,
+            vm_state: None,
             log_path: String::new(),
         }
     }
@@ -2361,4 +2392,16 @@ mod tests {
         assert!(!wait.outcome.is_success());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
+    #[test]
+    fn failed_attempt_renders_captured_all_vcpu_state() {
+        let mut result = result_with(&[]);
+        result.kernel_tests_passed = false;
+        result.timed_out = true;
+        result.vm_state = Some("CPU#0\nRIP=0x401000\nCPU#7\nRIP=0x402000".into());
+        let rendered = render_attempt_result(&attempt(1, 1, result));
+        assert!(rendered.contains("VM state (all vCPUs) captured at failure"));
+        assert!(rendered.contains("CPU#7"));
+        assert!(rendered.contains("RIP=0x402000"));
+    }
+
 }
