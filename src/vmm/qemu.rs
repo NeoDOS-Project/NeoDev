@@ -59,7 +59,7 @@ impl VmInstance for QemuInstance {
     fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<VmExit>> {
         use std::os::unix::process::ExitStatusExt;
         let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
+        loop {
             match self.child.try_wait()? {
                 Some(status) => {
                     return Ok(Some(match status.code() {
@@ -70,10 +70,16 @@ impl VmInstance for QemuInstance {
                         },
                     }));
                 }
-                None => std::thread::sleep(Duration::from_millis(100)),
+                None => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Ok(None);
+                    }
+                    let step = (deadline - now).min(Duration::from_millis(100));
+                    std::thread::sleep(step);
+                }
             }
         }
-        Ok(None)
     }
     fn kill(&mut self) -> Result<()> {
         if self

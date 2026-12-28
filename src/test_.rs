@@ -3,7 +3,7 @@ use crate::discovery::Discovery;
 use crate::image;
 use crate::vmm;
 use crate::vmm::{NetworkMode, StorageMode, VmConfig};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use colored::*;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -388,11 +388,29 @@ fn finish_attempt_after_wait(
     wait_result: Result<TestResult>,
     serial_path: &Path,
 ) -> Result<TestResult> {
+    // Check one last time before issuing stop: an already-exited VM must not
+    // turn into a passing result, and cleanup errors must remain visible.
+    let pre_stop_exit = instance.wait_timeout(Duration::ZERO);
     let kill_result = instance.kill();
     let log_path = serial_path.display().to_string();
     match (wait_result, kill_result) {
         (Ok(mut result), Ok(())) => {
             result.log_path = log_path;
+            match pre_stop_exit {
+                Ok(Some(exit)) => {
+                    if result.unexpected_exit.is_none() {
+                        result.unexpected_exit = Some(format!(
+                            "VM exited unexpectedly before host stop ({exit})"
+                        ));
+                    }
+                }
+                Ok(None) => {}
+                Err(wait_err) => {
+                    result.cleanup_failure = Some(format!(
+                        "failed to verify VM state before stop: {wait_err:#}"
+                    ));
+                }
+            }
             Ok(result)
         }
         (Ok(mut result), Err(kill_err)) => {
@@ -402,7 +420,12 @@ fn finish_attempt_after_wait(
             ));
             Ok(result)
         }
-        (Err(wait_err), Ok(())) => Err(wait_err),
+        (Err(wait_err), Ok(())) => match pre_stop_exit {
+            Ok(_) => Err(wait_err),
+            Err(pre_err) => Err(wait_err.context(format!(
+                "also failed to check VM state before stop: {pre_err:#}"
+            ))),
+        },
         (Err(wait_err), Err(kill_err)) => Err(wait_err.context(format!(
             "also failed to stop VM after test error: {kill_err:#}"
         ))),
@@ -472,7 +495,20 @@ fn wait_for_test_completion(
             // The shell prompt alone is never completion evidence.
             loop {
                 if userland_suites_finished(&output_lines) {
-                    finished = true;
+                    // The guest test image must stay alive in the shell until
+                    // the host stops it. Re-check liveness at completion so a
+                    // crash/panic immediately after the final markers cannot
+                    // be reported as PASS.
+                    match instance.wait_timeout(Duration::ZERO) {
+                        Ok(Some(exit)) => {
+                            unexpected_exit = Some(format!(
+                                "VM exited unexpectedly at test completion ({exit})"
+                            ));
+                            finished = false;
+                        }
+                        Ok(None) => finished = true,
+                        Err(e) => return Err(e).context("failed to check VM liveness at completion"),
+                    }
                     break 'outer;
                 }
                 if Instant::now() >= deadline {
@@ -1204,6 +1240,14 @@ const DHCP_FAILED_MARKERS: &[&str] = &[
     "PRUEBA_DHCP_FALLADA",  // es-ES
     "PROVA_DHCP_FALLADA",   // ca-ES
 ];
+const DHCP_PANIC_MARKERS: &[&str] = &[
+    "KERNEL PANIC",
+    "[PANIC]",
+    "DOUBLE FAULT",
+    "GPF:",
+    "panic!",
+    "BUGCHECK",
+];
 
 fn contains_any_marker(text: &str, markers: &[&str]) -> bool {
     text.lines().any(|line| {
@@ -1229,6 +1273,7 @@ fn dhcp_test_failed(text: &str) -> bool {
 enum DhcpVerdict {
     Passed,
     FailedMarker,
+    KernelPanic(String),
     Timeout,
     UnexpectedExit(vmm::VmExit),
     BackendError(String),
@@ -1253,6 +1298,7 @@ impl DhcpOutcome {
         match &self.verdict {
             DhcpVerdict::Passed => "PASSED".into(),
             DhcpVerdict::FailedMarker => "FAILED (explicit failure marker)".into(),
+            DhcpVerdict::KernelPanic(_) => "KERNEL PANIC".into(),
             DhcpVerdict::Timeout => "TIMEOUT".into(),
             DhcpVerdict::UnexpectedExit(exit) => format!("UNEXPECTED EXIT ({exit})"),
             DhcpVerdict::BackendError(error) => format!("BACKEND ERROR ({error})"),
@@ -1267,6 +1313,9 @@ impl DhcpOutcome {
         let mut reason = match &self.verdict {
             DhcpVerdict::Passed => "DHCP test passed but VM cleanup failed".to_string(),
             DhcpVerdict::FailedMarker => "guest reported an explicit DHCP failure marker".to_string(),
+            DhcpVerdict::KernelPanic(line) => {
+                format!("kernel panic during DHCP test: {line}")
+            }
             DhcpVerdict::Timeout => "timed out waiting for DHCP completion".to_string(),
             DhcpVerdict::UnexpectedExit(exit) => {
                 format!("VM exited unexpectedly before DHCP completion ({exit})")
@@ -1308,8 +1357,20 @@ fn read_dhcp_serial_into(
     Ok(())
 }
 
+fn first_dhcp_panic(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let clean = strip_ansi(line);
+        if DHCP_PANIC_MARKERS.iter().any(|m| clean.contains(m)) {
+            return Some(clean.trim().to_string());
+        }
+    }
+    None
+}
+
 fn classify_dhcp_text(text: &str) -> Option<DhcpVerdict> {
-    if dhcp_test_failed(text) {
+    if let Some(line) = first_dhcp_panic(text) {
+        Some(DhcpVerdict::KernelPanic(line))
+    } else if dhcp_test_failed(text) {
         Some(DhcpVerdict::FailedMarker)
     } else if dhcp_test_complete(text) {
         if dhcp_test_passed(text) {
@@ -1354,7 +1415,23 @@ fn wait_for_dhcp_result_with(
         }
         let full_text = output_lines.join("\n");
         if let Some(found) = classify_dhcp_text(&full_text) {
-            verdict = Some(found);
+            // If the VM exited right as the final marker appeared, do not let
+            // a PASS marker hide unexpected termination.
+            let exit_check = match instance.wait_timeout(Duration::ZERO) {
+                Ok(exit) => exit,
+                Err(e) => {
+                    verdict = Some(DhcpVerdict::BackendError(format!(
+                        "failed to verify VM liveness: {e:#}"
+                    )));
+                    break;
+                }
+            };
+            verdict = Some(match (found, exit_check) {
+                (DhcpVerdict::Passed | DhcpVerdict::Incomplete, Some(exit)) => {
+                    DhcpVerdict::UnexpectedExit(exit)
+                }
+                (found, _) => found,
+            });
             break;
         }
         if Instant::now() >= deadline {
@@ -1400,7 +1477,9 @@ fn wait_for_dhcp_result_with(
     let full_text = output_lines.join("\n");
     let mut verdict = verdict.unwrap_or(DhcpVerdict::Timeout);
     if !matches!(verdict, DhcpVerdict::BackendError(_)) {
-        if dhcp_test_failed(&full_text) {
+        if let Some(line) = first_dhcp_panic(&full_text) {
+            verdict = DhcpVerdict::KernelPanic(line);
+        } else if dhcp_test_failed(&full_text) {
             verdict = DhcpVerdict::FailedMarker;
         } else if matches!(verdict, DhcpVerdict::Timeout | DhcpVerdict::Incomplete)
             && dhcp_test_complete(&full_text)
@@ -2402,6 +2481,64 @@ mod tests {
         assert!(rendered.contains("VM state (all vCPUs) captured at failure"));
         assert!(rendered.contains("CPU#7"));
         assert!(rendered.contains("RIP=0x402000"));
+    }
+
+
+    #[test]
+    fn completion_marker_followed_by_vm_exit_is_not_success() {
+        let path = temp_serial("completion-exit", &valid_text());
+        let mut mock = MockInstance::new();
+        // First wait_timeout(100ms) -> no exit; liveness check at completion
+        // sees an unexpected exit.
+        mock.waits.push_back(Ok(None));
+        mock.waits.push_back(Ok(Some(VmExit::Exited(0))));
+        let result = wait_for_test_completion(&mut mock, 2, &path).unwrap();
+        assert!(result.unexpected_exit.is_some());
+        assert!(!result.is_success());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn dhcp_pass_marker_before_kernel_panic_fails_as_panic() {
+        let path = temp_serial(
+            "dhcp-panic",
+            "DHCPTEST_PASSED\nDHCPTEST_COMPLETE\nKERNEL PANIC: injected\n",
+        );
+        let mut mock = MockInstance::new();
+        let wait = wait_for_dhcp_result_with(
+            &mut mock,
+            Duration::from_secs(1),
+            &path,
+            Duration::ZERO,
+            Duration::from_millis(1),
+        );
+        assert!(matches!(wait.outcome.verdict, DhcpVerdict::KernelPanic(_)));
+        assert!(!wait.outcome.is_success());
+        let rendered = render_dhcp_test_result(&wait.output_lines, &wait.outcome, Duration::from_millis(5));
+        assert!(rendered.contains("KERNEL PANIC"), "{rendered}");
+        assert!(rendered.contains("DHCP INTEGRATION TEST: FAILED"), "{rendered}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn dhcp_pass_marker_followed_by_exit_is_unexpected_exit() {
+        let path = temp_serial(
+            "dhcp-pass-exit",
+            "DHCPTEST_PASSED\nDHCPTEST_COMPLETE\n",
+        );
+        let mut mock = MockInstance::new();
+        // Liveness check right after classifying the pass marker sees an exit.
+        mock.waits.push_back(Ok(Some(VmExit::Exited(1))));
+        let wait = wait_for_dhcp_result_with(
+            &mut mock,
+            Duration::from_secs(1),
+            &path,
+            Duration::ZERO,
+            Duration::from_millis(1),
+        );
+        assert_eq!(wait.outcome.verdict, DhcpVerdict::UnexpectedExit(VmExit::Exited(1)));
+        assert!(!wait.outcome.is_success());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
 }

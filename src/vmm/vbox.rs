@@ -18,14 +18,18 @@ impl VmInstance for VBoxInstance {
     fn serial_path(&self) -> Option<&Path> { self.serial_file.as_deref() }
     fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<VmExit>> {
         let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
+        loop {
             let status = vm_status(&self.vm_name)?;
             if let Some(exit) = stopped_status_exit(status) {
                 return Ok(Some(exit));
             }
-            std::thread::sleep(Duration::from_millis(500));
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            let step = (deadline - now).min(Duration::from_millis(500));
+            std::thread::sleep(step);
         }
-        Ok(None)
     }
     fn kill(&mut self) -> Result<()> { vm_poweroff(&self.vm_name) }
     fn pid(&self) -> Option<u32> { None }
