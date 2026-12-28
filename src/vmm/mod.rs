@@ -7,6 +7,25 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum VmStatus { Running, Paused, Stopped, NotFound }
 
+/// Real VM termination status: a normal exit code, a signal death, or a
+/// backend that only knows the VM stopped without exposing a code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmExit {
+    Exited(i32),
+    Signaled(i32),
+    StoppedUnknown,
+}
+
+impl std::fmt::Display for VmExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VmExit::Exited(c) => write!(f, "exited with code {}", c),
+            VmExit::Signaled(s) => write!(f, "terminated by signal {}", s),
+            VmExit::StoppedUnknown => write!(f, "stopped (exit status unavailable)"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NetworkMode { User, Bridged, None }
 
@@ -41,9 +60,14 @@ pub enum StorageMode { Ahci, Ata, Nvme, Virtio }
 #[allow(dead_code)]
 pub trait VmInstance: Send {
     fn serial_path(&self) -> Option<&Path>;
-    fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<i32>>;
+    fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<VmExit>>;
     fn kill(&mut self) -> Result<()>;
     fn pid(&self) -> Option<u32>;
+    /// Best-effort diagnostics captured while the VM is still alive after a
+    /// failure (QEMU returns `info cpus` + `info registers -a` for all vCPUs).
+    fn capture_diagnostics(&self) -> Result<String> {
+        Ok(String::new())
+    }
 }
 
 pub trait HypervisorBackend: Send + Sync {

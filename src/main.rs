@@ -188,6 +188,10 @@ enum Commands {
         /// every iteration (tests leave the volume mutated)
         #[arg(long)]
         keep_disk: bool,
+        /// Strict validation campaign: fail on any retry (even if it passes),
+        /// unexpected VM exit, timeout or stall.
+        #[arg(long)]
+        strict: bool,
         /// Guest display resolution: WIDTHxHEIGHT (e.g. 1024x768), "none"
         /// (disable GOP for serial-fallback testing), or "default".
         /// Overrides [vm] resolution.
@@ -433,8 +437,8 @@ fn main() -> Result<()> {
         Commands::Run { storage, net, kvm, gdb, bdm, headless, serial, resolution, backend } =>
             cmd_run(&cfg, storage, net.as_deref(), *kvm, *gdb, *bdm, *headless, resolution.as_deref(), serial.as_deref(), backend.as_deref()),
         Commands::Rdp { .. } => unreachable!("RDP is dispatched before project discovery"),
-        Commands::Test { storage, kvm, iterations, timeout, stall_retries, keep_disk, resolution, backend } =>
-            cmd_test(&cfg, &disc, storage, *kvm, *iterations, *timeout, *stall_retries, *keep_disk, resolution.as_deref(), backend.as_deref()),
+        Commands::Test { storage, kvm, iterations, timeout, stall_retries, keep_disk, strict, resolution, backend } =>
+            cmd_test(&cfg, &disc, storage, *kvm, *iterations, *timeout, *stall_retries, *keep_disk, *strict, resolution.as_deref(), backend.as_deref()),
         Commands::Durability { storage, timeout, backend, keep_disk } =>
             durability::run(&cfg, &disc, storage, *timeout, backend.as_deref(), *keep_disk),
         Commands::NeodiskTest { timeout, backend } =>
@@ -681,9 +685,12 @@ fn effective_headless(cli: Option<bool>, cfg: &config::Config, backend: &str) ->
 fn cmd_test(
     cfg: &config::Config,
     disc: &discovery::Discovery,
-    storage_str: &str, kvm: bool, iterations: u32, timeout: u64, stall_retries: u32, keep_disk: bool,
+    storage_str: &str, kvm: bool, iterations: u32, timeout: u64, stall_retries: u32, keep_disk: bool, strict: bool,
     resolution: Option<&str>, backend: Option<&str>,
 ) -> Result<()> {
+    if iterations == 0 {
+        anyhow::bail!("--iterations must be >= 1");
+    }
     use vmm::StorageMode;
     let storage = match storage_str {
         "ahci" => StorageMode::Ahci,
@@ -707,14 +714,11 @@ fn cmd_test(
         backend: actual_backend.to_string(),
         stall_retries,
         fresh_disk: !keep_disk,
+        strict,
     };
 
     let result = test_::run_tests(&cfg, disc, &opts)?;
-    if !result.kernel_tests_passed
-        || !result.command_tests_passed
-        || !result.shell_tests_passed
-        || !result.panics.is_empty()
-    {
+    if !result.is_success() {
         anyhow::bail!("Tests failed");
     }
     Ok(())

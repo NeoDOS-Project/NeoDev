@@ -62,9 +62,23 @@ pub fn run(cfg: &Config, disc: &Discovery, timeout_secs: u64, backend: Option<&s
         if Instant::now() >= deadline { break false; }
         std::thread::sleep(Duration::from_millis(100));
     };
-    let _ = instance.kill();
+    let kill = instance.kill();
+    let mut failure: Option<anyhow::Error> = None;
     if !ok {
-        bail!("neodisk format test failed or timed out:\n{}", tail(&text));
+        failure = Some(anyhow::anyhow!(
+            "neodisk format test failed or timed out:\n{}",
+            tail(&text)
+        ));
+    }
+    if let Err(kill_err) = kill {
+        let stop_err = kill_err.context("failed to stop VM after neodisk format test");
+        failure = Some(match failure {
+            Some(previous) => previous.context(format!("also: {stop_err:#}")),
+            None => stop_err,
+        });
+    }
+    if let Some(err) = failure {
+        return Err(err);
     }
     println!("  {} Partition 1 formatted as NE2/NEW via neodisk", "[✓]".bold().green());
     println!("{} NEODISK FORMAT PASS", "[✓]".bold().green());
@@ -85,8 +99,15 @@ fn build_image(cfg: &Config, disc: &Discovery) -> Result<()> {
         let _ = std::fs::remove_file(&esp);
         Ok(())
     })();
-    image::restore_hive(cfg)?;
-    result
+    let restore = image::restore_hive(cfg);
+    match (result, restore) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(e)) => Err(e),
+        (Err(e), Ok(())) => Err(e),
+        (Err(build_err), Err(restore_err)) => Err(build_err.context(format!(
+            "also failed to restore the system hive: {restore_err:#}"
+        ))),
+    }
 }
 
 fn tail(text: &str) -> String {

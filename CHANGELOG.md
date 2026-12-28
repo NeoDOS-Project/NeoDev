@@ -1,5 +1,71 @@
 # Changelog
 
+## v0.8.3 (2026-12-28)
+
+### Fixed
+
+- **Single authoritative campaign verdict and retained diagnostics.**
+  `neodev test` prints only one final `OVERALL:` line after all iterations and
+  retries; per-attempt lines never claim `PASSED` before strict retry
+  penalties, failed-attempt logs/categories are retained, and `cmd_test`
+  decides solely from the aggregated campaign result.
+- **Cleanup, DHCP and VM exit handling fail closed.** Kill/poweroff failures,
+  unexpected exits, backend wait errors, incomplete serial reads and hive
+  restore failures are surfaced as failures after test diagnostics are
+  preserved. Strict mode fails on any retry even when the retry passes, and
+  `--iterations 0` is rejected.
+- **QEMU/VirtualBox lifecycle hardening.** `kill()` checks `try_wait`, exit
+  status and wait errors; VirtualBox `wait_timeout` treats a missing VM as an
+  unknown stop (failure) and `vm_poweroff` propagates `VBoxManage` failures.
+- **All-vCPU diagnostics on failures.** QEMU headless test instances expose a
+  per-run diagnostic HMP socket; failed/stalled/timed-out attempts capture
+  `info cpus` and `info registers -a` for every vCPU before the VM is killed,
+  preserve the cleaned dump in the attempt result and retained failure
+  diagnostics, and include it in wait errors.
+- Cleared all Clippy warnings (`-D warnings`) and added mocked tests for
+  campaign output/verdicts, strict retries, cleanup/DHCP failures, VM kill
+  paths, HMP capture cleaning and all-vCPU diagnostic rendering.
+
+## v0.8.2 (2026-12-28)
+
+### Fixed
+
+- **Strict exit, timeout and marker validation.** Any unexpected VM exit
+  (including exit code 0 before the harness stops the VM) fails the run; POSIX
+  signals and VirtualBox's unknown stop status are preserved instead of being
+  reported as success. Timeout and stall states are explicit and can never be
+  hidden by otherwise complete PASS markers.
+- **Kernel evidence requires both summary and completion.** `ALL_TESTS_COMPLETE`
+  without a parsed positive summary, a summary without the completion marker,
+  malformed or zero summaries, and failed kernel test lines all fail closed.
+  Command/Shell and probe markers are matched as exact structured lines rather
+  than substrings, and the prompt never substitutes for completion markers.
+- **Campaign diagnostics and strict mode.** `--strict` fails on any retry even
+  if the retry passes; `--iterations 0` is rejected. Each attempt gets a unique
+  serial log under `target/neodev-test-logs/` plus a unique QEMU stderr log,
+  and retry/success-after-retry outcomes are reported separately.
+- **DHCP and hive isolation.** DHCP validates PASS+COMPLETE with no FAIL marker,
+  handles split serial lines, reports unexpected exit/timeout explicitly and
+  restores the original hive even on image/build errors; hive backups are never
+  overwritten by an already-mutated test hive.
+- Added parser regression tests for exit/timeout/stall/retry fields, exact
+  marker matching, kernel summary/completion coupling, predictive skip vs
+  failure, and DHCP PASS+FAIL rejection.
+
+## v0.8.1 (2026-12-28)
+
+### Fixed
+
+- **Structured test validation no longer reports false PASS.** Command and
+  NeoShell suites now require both localized PASS and completion markers; the
+  shell prompt no longer substitutes for missing markers. Required guest
+  probes (`NEMAUTH`, `NEMLOAD`, `PACK`, `AIO`, `STORAGE`, `NEODISK` self-test
+  and contract, `WAITTEST`, `TCPTEST`, `NETCLI`, `NETSRV`) must publish their
+  PASS markers and any probe failure line fails the overall result. Optional
+  skips are reported explicitly, iterations stop on any failed iteration, and
+  `neodev dhcp` returns a nonzero exit status on timeout or failure.
+
+
 ## v0.8.0 (2026-12-27)
 
 ### Added

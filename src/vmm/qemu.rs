@@ -1,8 +1,10 @@
 use crate::config::{Config, Resolution};
-use crate::vmm::{HypervisorBackend, NetworkMode, StorageMode, VmConfig, VmInstance, VmStatus};
+use crate::vmm::{HypervisorBackend, NetworkMode, StorageMode, VmConfig, VmExit, VmInstance, VmStatus};
 use anyhow::{Context, Result};
 use colored::*;
 use std::path::Path;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -12,19 +14,123 @@ struct QemuInstance {
     child: Child,
     #[allow(dead_code)]
     serial_file: Option<std::path::PathBuf>,
+    diagnostic_socket: Option<std::path::PathBuf>,
+}
+
+impl Drop for QemuInstance {
+    fn drop(&mut self) {
+        if let Some(path) = &self.diagnostic_socket {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Strip HMP readline escape/echo artefacts while keeping every register line.
+fn clean_hmp_output(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ch.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                }
+                Some(_) => { chars.next(); }
+                None => {}
+            }
+        } else if c == '\u{8}' {
+            out.pop();
+        } else if c == '\r' {
+            // Ignore CR; HMP terminates lines with CRLF.
+        } else if c == '\n' || c == '\t' || c >= ' ' {
+            out.push(c);
+        }
+    }
+    out
 }
 
 impl VmInstance for QemuInstance {
     fn serial_path(&self) -> Option<&Path> { self.serial_file.as_deref() }
-    fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<i32>> {
+    fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<VmExit>> {
+        use std::os::unix::process::ExitStatusExt;
         let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            match self.child.try_wait()? { Some(status) => return Ok(status.code()), None => std::thread::sleep(Duration::from_millis(100)) }
+        loop {
+            match self.child.try_wait()? {
+                Some(status) => {
+                    return Ok(Some(match status.code() {
+                        Some(code) => VmExit::Exited(code),
+                        None => match status.signal() {
+                            Some(sig) => VmExit::Signaled(sig),
+                            None => VmExit::StoppedUnknown,
+                        },
+                    }));
+                }
+                None => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Ok(None);
+                    }
+                    let step = (deadline - now).min(Duration::from_millis(100));
+                    std::thread::sleep(step);
+                }
+            }
         }
-        Ok(None)
     }
-    fn kill(&mut self) -> Result<()> { let _ = self.child.kill(); let _ = self.child.wait(); Ok(()) }
+    fn kill(&mut self) -> Result<()> {
+        if self
+            .child
+            .try_wait()
+            .context("Failed to check QEMU process state")?
+            .is_some()
+        {
+            return Ok(());
+        }
+        if let Err(kill_err) = self.child.kill() {
+            // The process may have exited between try_wait() and kill().
+            if self
+                .child
+                .try_wait()
+                .context("Failed to re-check QEMU process state")?
+                .is_some()
+            {
+                return Ok(());
+            }
+            return Err(kill_err).context("Failed to kill QEMU process");
+        }
+        self.child
+            .wait()
+            .context("Failed to reap QEMU process after kill")?;
+        Ok(())
+    }
     fn pid(&self) -> Option<u32> { Some(self.child.id()) }
+    fn capture_diagnostics(&self) -> Result<String> {
+        let path = self.diagnostic_socket.as_ref()
+            .context("QEMU diagnostic monitor socket not configured")?;
+        let mut stream = UnixStream::connect(path)
+            .with_context(|| format!("connect QEMU diagnostic monitor {}", path.display()))?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        stream.set_read_timeout(Some(Duration::from_millis(400)))?;
+        stream.write_all(b"info cpus\n")?;
+        std::thread::sleep(Duration::from_millis(150));
+        stream.write_all(b"info registers -a\n")?;
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
+                Err(e) => return Err(e).context("read QEMU diagnostic monitor"),
+            }
+        }
+        let cleaned = clean_hmp_output(&String::from_utf8_lossy(&raw));
+        Ok(cleaned.trim().to_string())
+    }
 }
 
 impl HypervisorBackend for QemuBackend {
@@ -208,11 +314,23 @@ impl HypervisorBackend for QemuBackend {
         cmd.args(["-no-reboot"]);
         if let Some(ref serial_file) = vmcfg.serial_file { cmd.args(["-serial", &format!("file:{}", serial_file.display())]); }
 
-        let stderr_path = format!("/tmp/neodos-qemu-{}.stderr.log", std::process::id());
+        let unique = vmcfg.serial_file.as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("run");
+        let diag_socket = std::path::PathBuf::from(format!(
+            "/tmp/neodev-qmon-{}-{}.sock", std::process::id(), unique));
+        let _ = std::fs::remove_file(&diag_socket);
+        cmd.args(["-monitor", &format!("unix:{},server,nowait", diag_socket.display())]);
+        let stderr_path = format!("/tmp/neodos-qemu-{}-{}.stderr.log", std::process::id(), unique);
         let stderr_file = std::fs::File::create(&stderr_path)
             .context("Failed to create QEMU test stderr log")?;
         let child = cmd.stdout(Stdio::null()).stderr(Stdio::from(stderr_file)).spawn().context("Failed to start QEMU")?;
-        Ok(Box::new(QemuInstance { child, serial_file: vmcfg.serial_file.clone() }))
+        Ok(Box::new(QemuInstance {
+            child,
+            serial_file: vmcfg.serial_file.clone(),
+            diagnostic_socket: Some(diag_socket),
+        }))
     }
 
     fn stop(&self, _cfg: &Config, _vmcfg: &VmConfig) -> Result<()> {
@@ -307,8 +425,36 @@ fn qemu_test_debug_enabled() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{display_args, env_flag, select_cpu_model};
+    use super::{clean_hmp_output, display_args, env_flag, select_cpu_model, QemuInstance};
     use crate::config::Resolution;
+    use crate::vmm::VmInstance;
+    use std::process::Command;
+    use std::time::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_accepts_already_exited_child() {
+        let child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let mut instance = QemuInstance {
+            child,
+            serial_file: None,
+            diagnostic_socket: None,
+        };
+        instance.kill().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_terminates_and_reaps_running_child() {
+        let child = Command::new("sh").args(["-c", "sleep 30"]).spawn().unwrap();
+        let mut instance = QemuInstance {
+            child,
+            serial_file: None,
+            diagnostic_socket: None,
+        };
+        instance.kill().unwrap();
+    }
 
     #[test]
     fn tcg_uses_skylake() {
@@ -346,4 +492,14 @@ mod tests {
         assert!(env_flag(Some("TRUE")));
         assert!(env_flag(Some(" true ")));
     }
+    #[test]
+    fn hmp_capture_preserves_every_vcpu_registers() {
+        let raw = "(qemu) \u{1b}[K\u{1b}[Dinfo registers -a\r\nCPU#0\r\nRAX=0000000000000001\r\nCPU#7\r\nRIP=0000000000401234\r\n(qemu) ";
+        let clean = clean_hmp_output(raw);
+        assert!(clean.contains("CPU#0"));
+        assert!(clean.contains("CPU#7"));
+        assert!(clean.contains("RIP=0000000000401234"));
+        assert!(!clean.contains('\u{1b}'));
+    }
+
 }
