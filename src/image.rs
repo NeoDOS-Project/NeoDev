@@ -970,14 +970,13 @@ pub fn create_esp_image(cfg: &Config) -> Result<std::path::PathBuf> {
     let kernel_src = cfg.neodos_root.join("kernel.elf");
     let fs_image = cfg.neodos_root.join("data").join("neodos_image.img");
 
-    // The ESP holds the whole NE2 filesystem as `neodos.fs`, so an ESP the same
-    // size as the filesystem cannot fit it once FAT metadata is accounted for.
-    // Grow the ESP to fit its payload instead of failing with `Disk full`.
-    let payload_bytes = [&bootloader_src, &kernel_src, &fs_image]
-        .into_iter()
-        .filter_map(|path| std::fs::metadata(path).ok())
-        .map(|meta| meta.len())
-        .sum::<u64>();
+    // The ESP holds the whole NE2 filesystem as `neodos.fs`, plus two
+    // preallocated A/B kernel slots (each fixed 16 MiB so neoupdate can
+    // overwrite the inactive slot in place via the FAT32 writer).
+    const KERNEL_SLOT_BYTES: u64 = 16 * 1024 * 1024;
+    let fs_payload = std::fs::metadata(&fs_image).map(|m| m.len()).unwrap_or(0);
+    let bootloader_payload = std::fs::metadata(&bootloader_src).map(|m| m.len()).unwrap_or(0);
+    let payload_bytes = bootloader_payload + 2 * KERNEL_SLOT_BYTES + 64 + fs_payload;
     let esp_size = esp_size_for_payload(cfg.esp_size_mb, payload_bytes);
     if esp_size > cfg.esp_size_mb {
         println!(
@@ -1022,11 +1021,37 @@ pub fn create_esp_image(cfg: &Config) -> Result<std::path::PathBuf> {
             )?;
         }
         if kernel_src.exists() {
-            let src = kernel_src.to_string_lossy().to_string();
+            let kernel = std::fs::read(&kernel_src)?;
+            if kernel.len() as u64 > KERNEL_SLOT_BYTES {
+                anyhow::bail!(
+                    "kernel.elf is {} bytes, exceeds the {} byte A/B slot",
+                    kernel.len(),
+                    KERNEL_SLOT_BYTES
+                );
+            }
+            let mut slot_data = vec![0u8; KERNEL_SLOT_BYTES as usize];
+            slot_data[..kernel.len()].copy_from_slice(&kernel);
+            let slot_tmp = cfg.neodos_root.join("tmp_kernel_slot.elf");
+            std::fs::write(&slot_tmp, &slot_data)?;
+            let src = slot_tmp.to_string_lossy().to_string();
+            for dest in ["::/EFI/NeoDOS/kernel.elf", "::/EFI/NeoDOS/kernelb.elf"] {
+                run_checked(
+                    Command::new("mcopy").args(["-i", &esp_path, &src, dest]),
+                    &format!("copying preallocated kernel slot to {dest}"),
+                )?;
+            }
+            let _ = std::fs::remove_file(&slot_tmp);
+            let slot_cfg = cfg.neodos_root.join("tmp_slot.cfg");
+            let mut state = vec![b'\n'; 64];
+            let initial = b"ACTIVE=A\nTRIES=3\n";
+            state[..initial.len()].copy_from_slice(initial);
+            std::fs::write(&slot_cfg, &state)?;
+            let cfg_src = slot_cfg.to_string_lossy().to_string();
             run_checked(
-                Command::new("mcopy").args(["-i", &esp_path, &src, "::/EFI/NeoDOS/kernel.elf"]),
-                "copying kernel.elf to the ESP image",
+                Command::new("mcopy").args(["-i", &esp_path, &cfg_src, "::/EFI/NeoDOS/slot.cfg"]),
+                "copying slot.cfg to the ESP image",
             )?;
+            let _ = std::fs::remove_file(&slot_cfg);
         }
 
         if fs_image.exists() {
