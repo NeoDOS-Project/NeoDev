@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.9.0 (2026-12-29)
+
+### Added
+
+- **Signed NXP packaging in the build (`neodev build --image`).**
+  `build_nxp_packages` now uses `tools/nxpbuild`/`libneopkg`, packages userbin
+  projects with a `neopkg.toml` (including their `resources/locale/*` NLT
+  catalogs), signs with `NEODOS_PACKAGE_KEY`/`NEODOS_PACKAGE_KEY_FILE` when
+  set, and generates `data/packages/index.nxi`. Generated `.nxp`/`.nxi` files
+  are shipped in `C:\Temp\Packages` by the image builder.
+
 ## v0.8.0 (2026-12-27)
 
 ### Added

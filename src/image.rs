@@ -664,6 +664,27 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// Recursively collect `packages/tzdata/Zoneinfo` files as `/`-separated relative paths.
+fn collect_zone_files(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_zone_files(root, &path, out)?;
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .with_context(|| format!("zoneinfo path {}", path.display()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let content = std::fs::read(&path)?;
+            out.push((rel, content));
+        }
+    }
+    Ok(())
+}
+
 fn collect_files(cfg: &Config, disc: &Discovery) -> Result<Vec<FileEntry>> {
     let mut files: Vec<FileEntry> = vec![];
     let root = &cfg.neodos_root;
@@ -811,13 +832,32 @@ fn collect_files(cfg: &Config, disc: &Discovery) -> Result<Vec<FileEntry>> {
         }
     }
 
+    // Curated IANA TZif database (`packages/tzdata/Zoneinfo` is both the
+    // baseline image tree and the payload of `org.neodos/tzdata`).
+    let zoneinfo_dir = root.join("packages").join("tzdata").join("Zoneinfo");
+    if zoneinfo_dir.exists() {
+        let mut zones: Vec<(String, Vec<u8>)> = Vec::new();
+        collect_zone_files(&zoneinfo_dir, &zoneinfo_dir, &mut zones)?;
+        zones.sort_by(|a, b| a.0.cmp(&b.0));
+        let count = zones.len();
+        for (rel, content) in zones {
+            files.push(FileEntry {
+                name: format!("/NeoDOS/System/Zoneinfo/{}", rel),
+                content,
+                mode: MODE_FILE | PERM_R,
+                is_dir: false,
+            });
+        }
+        println!("  Zoneinfo packed: {} file(s)", count);
+    }
+
     // Offline NXP packages shipped with the image (pilot: app/locale packs).
     let packages_dir = root.join("data/packages");
     if packages_dir.exists() {
         if let Ok(entries) = std::fs::read_dir(&packages_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) != Some("nxp") { continue; }
+                if !matches!(p.extension().and_then(|e| e.to_str()), Some("nxp") | Some("nxi")) { continue; }
                 let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue; };
                 let Ok(content) = std::fs::read(&p) else { continue; };
                 files.push(FileEntry {

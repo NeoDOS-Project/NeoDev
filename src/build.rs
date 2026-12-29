@@ -285,6 +285,9 @@ pub fn build_all(cfg: &Config, disc: &Discovery) -> Result<BuildReport> {
     let user_bins = build_user_bins(cfg, disc)?;
     let nxl_libs = build_nxl_libs(disc)?;
     let nem_drivers = build_nem_drivers(disc)?;
+    if let Err(err) = build_nxp_packages(cfg, disc, true, None) {
+        eprintln!("  {} NXP packaging skipped: {:#}", "[!]".bold().yellow(), err);
+    }
     let duration = overall_start.elapsed();
 
     Ok(BuildReport { kernel, bootloader, user_bins, nxl_libs, nem_drivers, duration })
@@ -340,47 +343,111 @@ pub fn build_nxp_packages(cfg: &Config, _disc: &Discovery, all: bool, name: Opti
         return Ok(());
     }
 
+    let nxpbuild_manifest = cfg.neodos_root.join("tools").join("nxpbuild").join("Cargo.toml");
+    let status = Command::new("cargo")
+        .args(["build", "--manifest-path"])
+        .arg(&nxpbuild_manifest)
+        .status()
+        .context("Failed to build nxpbuild")?;
+    if !status.success() {
+        anyhow::bail!("nxpbuild build failed");
+    }
+    let nxpbuild = cfg.neodos_root.join("tools").join("nxpbuild").join("target").join("debug").join("nxpbuild");
+    if !nxpbuild.exists() {
+        anyhow::bail!("nxpbuild binary not found at {}", nxpbuild.display());
+    }
+
+    let _ = compile_nlt_files(cfg);
+    let sign_key = std::env::var("NEODOS_PACKAGE_KEY")
+        .or_else(|_| std::env::var("NEODOS_PACKAGE_KEY_FILE").map(|p| format!("@{}", p)))
+        .ok();
+
+    let userbin_dir = cfg.neodos_root.join("userbin");
+    let packages_dir = cfg.neodos_root.join("data").join("packages");
+    std::fs::create_dir_all(&packages_dir)?;
+
     let mut built = 0;
     for project in &projects {
         if let Some(n) = name {
             if project.name != n { continue; }
         }
-
-        let nxp_output = cfg.neodos_root.join("packages").join(format!("{}.nxp", project.name));
-        std::fs::create_dir_all(nxp_output.parent().unwrap())?;
-
-        print!("  {:20} ", project.name);
-        std::io::Write::flush(&mut std::io::stdout())?;
-
-        let nxe_path = cfg.neodos_root.join("userbin").join(format!("{}.nxe", project.name));
-        if !nxe_path.exists() && !all {
-            println!("{} [SKIP - no .nxe]", "[!]".bold().yellow());
+        if !all && !project.dir.starts_with(&userbin_dir) {
             continue;
         }
 
-        let nxpkg_path = cfg.neodos_root.join("tools").join("nxpkg")
-            .join("target").join("debug").join("nxpkg");
-        if !nxpkg_path.exists() {
-            println!("{} [SKIP - nxpkg not built]", "[!]".bold().yellow());
-            continue;
-        }
+        let toml_path = project.dir.join("neopkg.toml");
+        let meta: toml::Value = toml::from_str(&std::fs::read_to_string(&toml_path)?)?;
+        let pkg_name = meta.get("name").and_then(|v| v.as_str()).unwrap_or(&project.name).to_string();
+        let pkg_version = meta.get("version").and_then(|v| v.as_str()).unwrap_or("1.0.0").to_string();
+        let nxp_output = packages_dir.join(format!("{}.nxp", project.name));
+        println!("  building package {} {} -> {}", pkg_name, pkg_version, nxp_output.display());
 
-        let status = std::process::Command::new(&nxpkg_path)
-            .args(["create", project.dir.to_str().unwrap(), nxp_output.to_str().unwrap()])
+        let mut cmd = Command::new(&nxpbuild);
+        if project.dir.starts_with(&userbin_dir) {
+            cmd.arg(&userbin_dir);
+            cmd.arg(&pkg_name);
+            cmd.arg(&pkg_version);
+            cmd.arg(&nxp_output);
+            cmd.arg("--manifest").arg(&toml_path);
+            cmd.arg("--include").arg(format!("{}.nxe", project.name));
+            for locale in ["en-US", "es-ES", "ca-ES"] {
+                let src = cfg
+                    .neodos_root
+                    .join("data")
+                    .join("locale")
+                    .join(locale)
+                    .join(format!("{}.nlt", project.name));
+                if src.exists() {
+                    cmd.arg("--add").arg(format!(
+                        "resources/locale/{}/{}.nlt={}",
+                        locale,
+                        project.name,
+                        src.display()
+                    ));
+                }
+            }
+        } else {
+            cmd.arg(&project.dir);
+            cmd.arg(&pkg_name);
+            cmd.arg(&pkg_version);
+            cmd.arg(&nxp_output);
+            cmd.arg("--manifest").arg(&toml_path);
+        }
+        if let Some(key) = &sign_key {
+            cmd.arg("--sign-key").arg(key);
+        }
+        let status = cmd
             .status()
-            .with_context(|| format!("Failed to create NXP for {}", project.name))?;
-
+            .with_context(|| format!("Failed to run nxpbuild for {}", project.name))?;
         if status.success() {
-            println!("{} [OK]", "[✓]".bold().green());
             built += 1;
         } else {
-            println!("{} [FAIL]", "[✗]".bold().red());
+            println!("  {} package {} failed", "[✗]".bold().red(), project.name);
         }
     }
 
-    if built > 0 {
-        println!("  {} NXP packages built", "[✓]".bold().green());
+    let mut artifacts: Vec<std::path::PathBuf> = std::fs::read_dir(&packages_dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("nxp"))
+        .collect();
+    artifacts.sort();
+    if !artifacts.is_empty() {
+        let index_out = packages_dir.join("index.nxi");
+        let mut cmd = Command::new(&nxpbuild);
+        cmd.arg("index").arg(&index_out);
+        for art in &artifacts {
+            cmd.arg(art);
+        }
+        if let Some(key) = &sign_key {
+            cmd.arg("--sign-key").arg(key);
+        }
+        let status = cmd.status().context("Failed to build repository index")?;
+        if !status.success() {
+            anyhow::bail!("nxpbuild index failed");
+        }
     }
+    println!("  {} NXP package(s) built in {}", "[✓]".bold().green(), packages_dir.display());
+    let _ = built;
     Ok(())
 }
 
