@@ -780,6 +780,33 @@ fn collect_files(cfg: &Config, disc: &Discovery) -> Result<Vec<FileEntry>> {
             let content = std::fs::read(&p)?;
             files.push(FileEntry { name: format!("/{}/{}.nxe", subdir, name), content, mode: MODE_FILE | default_perms(&format!("{}.NXE", name)), is_dir: false });
         }
+        // App resources packaged next to the binary (`resources/**`), used
+        // when running unpackaged from the image.
+        if let Some(project) = disc.user_bins.iter().find(|proj| &proj.name == name) {
+            let rdir = project.path.join("resources");
+            if rdir.is_dir() {
+                let mut rels: Vec<(String, Vec<u8>)> = Vec::new();
+                fn walk(rdir: &Path, cur: &Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
+                    let mut entries: Vec<_> = std::fs::read_dir(cur)?.filter_map(|e| e.ok()).collect();
+                    entries.sort_by_key(|e| e.file_name());
+                    for e in entries {
+                        let path = e.path();
+                        if path.is_dir() {
+                            walk(rdir, &path, out)?;
+                        } else if path.is_file() {
+                            let rel = path.strip_prefix(rdir)?.to_string_lossy().replace('\\', "/");
+                            out.push((rel, std::fs::read(&path)?));
+                        }
+                    }
+                    Ok(())
+                }
+                walk(&rdir, &rdir, &mut rels)?;
+                for (rel, content) in rels {
+                    let fname = format!("/{}/{}/resources/{}", subdir, name, rel);
+                    files.push(FileEntry { name: fname, content, mode: MODE_FILE | default_perms(&rel), is_dir: false });
+                }
+            }
+        }
     }
 
     // NXL shared libraries: package every `*.nxl` produced at the project root

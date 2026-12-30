@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.12.0 (2026-12-30)
+
+### Added
+
+- **App resources in NXP packages and image:** `userbin/<app>/resources/**`
+  is added to the signed NXP archive and copied beside the image binary under
+  `/NeoDOS/System/[Tools/]<app>/resources/`. Large data assets (>1 MiB, such as
+  shareware IWADs) are kept image-only to avoid bloating app installs.
+
 ## v0.11.0 (2026-12-30)
 
 ### Added
