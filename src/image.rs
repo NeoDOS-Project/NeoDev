@@ -832,6 +832,40 @@ fn collect_files(cfg: &Config, disc: &Discovery) -> Result<Vec<FileEntry>> {
         }
     }
 
+    // System PSF fonts shipped under /NeoDOS/System/Fonts. The kernel Font
+    // Manager reads FontPath/DefaultFont from
+    // CurrentControlSet\Services\FontManager and loads every .psf there.
+    let fonts_dir = root.join("data").join("fonts");
+    if fonts_dir.exists() {
+        let mut fonts: Vec<std::path::PathBuf> = std::fs::read_dir(&fonts_dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| e.eq_ignore_ascii_case("psf"))
+                                .unwrap_or(false)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        fonts.sort();
+        for p in &fonts {
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+            let content = std::fs::read(p)?;
+            files.push(FileEntry {
+                name: format!("/NeoDOS/System/Fonts/{}", name),
+                content,
+                mode: MODE_FILE | PERM_R,
+                is_dir: false,
+            });
+        }
+        println!("  Fonts packed: {} file(s)", fonts.len());
+    }
+
     // Curated IANA TZif database (`packages/tzdata/Zoneinfo` is both the
     // baseline image tree and the payload of `org.neodos/tzdata`).
     let zoneinfo_dir = root.join("packages").join("tzdata").join("Zoneinfo");

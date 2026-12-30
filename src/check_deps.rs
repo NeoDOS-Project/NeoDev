@@ -197,6 +197,21 @@ fn subsystems() -> HashMap<&'static str, Subsystem> {
         ],
     });
 
+    m.insert("font_manager", Subsystem {
+        paths: vec!["font_manager.rs", "font_manager/"],
+        allowed: vec!["scheduler", "memory", "hal", "arch",
+                       "object", "cm", "fs", "vfs", "globals",
+                       "font", "graphics", "handle", "security",
+                       "usermode", "console", "panic_classification"],
+        forbidden: vec![
+            "syscall", "input", "drivers", "buffer", "net",
+            "timers", "interrupts", "nem", "apc", "dpc", "kwait",
+            "crash", "debugger", "exception", "watchdog",
+            "virtio", "urn", "elf", "nxl", "work_queue",
+            "boot_benchmark", "abi_freeze",
+        ],
+    });
+
     m.insert("drivers", Subsystem {
         paths: vec!["drivers/"],
         allowed: vec!["arch", "hal", "memory", "scheduler",

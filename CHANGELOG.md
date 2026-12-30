@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **PSF system font packaging:** `collect_files()` packs every
+  `data/fonts/*.psf` into `/NeoDOS/System/Fonts/` so the kernel Font Manager
+  can load fonts configured by `FontManager\FontPath`/`DefaultFont`.
+- **`font_manager` dependency rule:** `check-deps` knows the kernel
+  `font_manager` integration layer (Registry/VFS loading of `\Font\` objects).
+
 ## v0.10.0 (2026-12-29)
 
 ### Added
