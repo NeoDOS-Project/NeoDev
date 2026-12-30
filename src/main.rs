@@ -810,6 +810,7 @@ fn cmd_nxe_meta(path: &Path, blob: Option<&Path>, inject: Option<&Path>, arch: &
     if let Some(v) = &md.min_kernel { println!("  Min kernel:    {}", v); }
     if let Some(v) = &md.dependencies { println!("  Dependencies:  {}", v); }
     if let Some(v) = &md.resource_dir { println!("  Resource dir:  {}", v); }
+    if let Some(icon) = &md.icon { println!("  Icon:           {} bytes", icon.len()); }
     if let Some(v) = md.manifest_flags { println!("  Flags:         {:#x}", v); }
     if let Some(v) = &md.original_filename { println!("  Original file: {}", v); }
     println!("  Note size:     {} bytes", md.note_blob().len());
