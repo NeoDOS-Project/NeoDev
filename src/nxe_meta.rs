@@ -38,6 +38,10 @@ pub const TAG_DEPENDENCIES: u16 = 0x000B;
 pub const TAG_RES_DIR: u16 = 0x000C;
 pub const TAG_MANIFEST_FLAGS: u16 = 0x000D;
 pub const TAG_ORIGINAL_FILENAME: u16 = 0x000E;
+/// Application icon blob (48x48 32-bpp ICO), embedded in the NXE metadata.
+pub const TAG_ICON: u16 = 0x0012;
+/// Maximum accepted icon payload (keeps the ELF note bounded).
+pub const MAX_ICON_BYTES: usize = 64 * 1024;
 
 pub const SUBSYSTEM_NATIVE: u32 = 0;
 pub const SUBSYSTEM_CONSOLE: u32 = 1;
@@ -66,6 +70,7 @@ pub struct NxeMetadata {
     pub resource_dir: Option<String>,
     pub manifest_flags: Option<u32>,
     pub original_filename: Option<String>,
+    pub icon: Option<Vec<u8>>,
 }
 
 impl NxeMetadata {
@@ -92,6 +97,9 @@ impl NxeMetadata {
             TAG_ORIGINAL_FILENAME,
             self.original_filename.as_deref(),
         );
+        if let Some(icon) = &self.icon {
+            put_blob(&mut out, TAG_ICON, icon);
+        }
         out
     }
 
@@ -114,7 +122,13 @@ pub fn parse_manifest(path: &Path, default_arch: &str) -> Result<NxeManifest> {
     let manifest_path = resolve_manifest_path(path);
     let text = std::fs::read_to_string(&manifest_path)
         .with_context(|| format!("cannot read {}", manifest_path.display()))?;
-    parse_manifest_str(&text, &manifest_path.display().to_string(), default_arch)
+    let base_dir = manifest_path.parent();
+    parse_manifest_inner(
+        &text,
+        &manifest_path.display().to_string(),
+        default_arch,
+        base_dir,
+    )
 }
 
 pub fn resolve_manifest_path(path: &Path) -> PathBuf {
@@ -126,7 +140,17 @@ pub fn resolve_manifest_path(path: &Path) -> PathBuf {
 }
 
 /// Parse `Cargo.toml` text. `source` is only used in error messages.
+#[cfg(test)]
 pub fn parse_manifest_str(text: &str, source: &str, default_arch: &str) -> Result<NxeManifest> {
+    parse_manifest_inner(text, source, default_arch, None)
+}
+
+fn parse_manifest_inner(
+    text: &str,
+    source: &str,
+    default_arch: &str,
+    base_dir: Option<&Path>,
+) -> Result<NxeManifest> {
     let doc: toml::Value =
         toml::from_str(text).with_context(|| format!("{source}: invalid TOML"))?;
     let package = doc
@@ -203,6 +227,7 @@ pub fn parse_manifest_str(text: &str, source: &str, default_arch: &str) -> Resul
     let mut resource_dir = None;
     let mut manifest_flags: Option<u32> = None;
     let mut original_filename = Some(format!("{name}.NXE"));
+    let mut icon: Option<Vec<u8>> = None;
 
     if let Some(custom) = custom {
         for (raw_key, value) in custom {
@@ -238,11 +263,28 @@ pub fn parse_manifest_str(text: &str, source: &str, default_arch: &str) -> Resul
                 "resource-dir" => resource_dir = Some(as_string(value, raw_key, source)?),
                 "manifest-flags" => manifest_flags = Some(parse_flags(value, raw_key, source)?),
                 "original-filename" => original_filename = Some(as_string(value, raw_key, source)?),
+                "icon" => {
+                    let rel = as_string(value, raw_key, source)?;
+                    let base = base_dir.ok_or_else(|| {
+                        anyhow!("{source}: [package.metadata.nxe] icon requires a manifest directory")
+                    })?;
+                    let icon_path = base.join(&rel);
+                    let data = std::fs::read(&icon_path).with_context(|| {
+                        format!("{source}: cannot read icon {}", icon_path.display())
+                    })?;
+                    if data.is_empty() || data.len() > MAX_ICON_BYTES {
+                        bail!(
+                            "{source}: [package.metadata.nxe] icon must be 1..={} bytes",
+                            MAX_ICON_BYTES
+                        );
+                    }
+                    icon = Some(data);
+                }
                 other => bail!(
                     "{source}: unknown [package.metadata.nxe] key \"{other}\"; allowed keys: \
                      enabled, product-name, product-version, file-version, description, author, \
                      license, arch, subsystem, language, min-kernel, dependencies, resource-dir, \
-                     manifest-flags, original-filename"
+                     manifest-flags, original-filename, icon"
                 ),
             }
         }
@@ -278,7 +320,13 @@ pub fn parse_manifest_str(text: &str, source: &str, default_arch: &str) -> Resul
         resource_dir,
         manifest_flags,
         original_filename,
+        icon,
     };
+    if let Some(icon) = &metadata.icon {
+        if icon.is_empty() || icon.len() > MAX_ICON_BYTES || icon.len() > u16::MAX as usize {
+            bail!("{source}: icon payload is too large to encode");
+        }
+    }
     validate_field_lengths(&metadata, source)?;
     Ok(NxeManifest { metadata, enabled })
 }
@@ -438,6 +486,13 @@ fn put_u32(out: &mut Vec<u8>, tag: u16, value: u32) {
     out.extend_from_slice(&tag.to_le_bytes());
     out.extend_from_slice(&4u16.to_le_bytes());
     out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_blob(out: &mut Vec<u8>, tag: u16, value: &[u8]) {
+    debug_assert!(value.len() <= u16::MAX as usize);
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(&(value.len() as u16).to_le_bytes());
+    out.extend_from_slice(value);
 }
 
 /// Build the complete ELF note: header, name and metadata block.
@@ -1046,6 +1101,23 @@ libneodos = { path = "../../libneodos" }
 
         let subsystem = field(&fields, TAG_SUBSYSTEM).unwrap();
         assert_eq!(subsystem, &SUBSYSTEM_CONSOLE.to_le_bytes());
+    }
+
+    #[test]
+    fn icon_tag_is_encoded_last() {
+        let mut m = parse_manifest_str(MANIFEST, "Cargo.toml", "x86_64").unwrap();
+        m.metadata.icon = Some(vec![0xAA, 0xBB, 0xCC]);
+        let fields = parse_desc(&m.metadata.encode_desc());
+        assert_eq!(field(&fields, TAG_ICON), Some(&[0xAA, 0xBB, 0xCC][..]));
+        let last = fields.last().unwrap().0;
+        assert_eq!(last, TAG_ICON);
+    }
+
+    #[test]
+    fn icon_requires_manifest_directory() {
+        let text = "[package]\nname = \"x\"\nversion = \"1.0.0\"\n[package.metadata.nxe]\nicon = \"missing.ico\"\n";
+        let err = parse_manifest_str(text, "Cargo.toml", "x86_64").unwrap_err().to_string();
+        assert!(err.contains("requires a manifest directory"));
     }
 
     #[test]

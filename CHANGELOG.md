@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.11.0 (2026-12-30)
 
 ### Added
 
@@ -9,6 +9,9 @@
   can load fonts configured by `FontManager\FontPath`/`DefaultFont`.
 - **`font_manager` dependency rule:** `check-deps` knows the kernel
   `font_manager` integration layer (Registry/VFS loading of `\Font\` objects).
+- **NXE icon metadata (`NEM_ICON`):** `[package.metadata.nxe] icon = "..."`
+  embeds a 48x48 ICO blob as TLV tag `0x0012` inside `.note.neodos`, so the
+  icon travels with the NXE and is available to the desktop/launcher.
 
 ## v0.10.0 (2026-12-29)
 
