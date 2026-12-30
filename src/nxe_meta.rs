@@ -140,6 +140,7 @@ pub fn resolve_manifest_path(path: &Path) -> PathBuf {
 }
 
 /// Parse `Cargo.toml` text. `source` is only used in error messages.
+#[cfg(test)]
 pub fn parse_manifest_str(text: &str, source: &str, default_arch: &str) -> Result<NxeManifest> {
     parse_manifest_inner(text, source, default_arch, None)
 }
