@@ -4,6 +4,7 @@ use crate::nxe_meta;
 use crate::report;
 use anyhow::{Context, Result};
 use colored::*;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
@@ -230,6 +231,22 @@ pub fn ensure_nem_drivers(disc: &Discovery) -> Result<()> {
     Ok(())
 }
 
+fn collect_app_resources(root: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) {
+    let dir = root.join(rel);
+    let Ok(read_dir) = std::fs::read_dir(&dir) else { return; };
+    let mut entries: Vec<_> = read_dir.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let child_rel = format!("{}/{}", rel, entry.file_name().to_string_lossy());
+        if path.is_dir() {
+            collect_app_resources(root, &child_rel, out);
+        } else if path.is_file() {
+            out.push((child_rel, path));
+        }
+    }
+}
+
 pub fn compile_nlt_files(cfg: &Config) -> Result<()> {
     let nltc_path = cfg.neodos_root.join("tools").join("nltc");
     let nltc_bin = nltc_path.join("target").join("debug").join("nltc");
@@ -425,6 +442,22 @@ pub fn build_nxp_packages(cfg: &Config, _disc: &Discovery, all: bool, name: Opti
                         src.display()
                     ));
                 }
+            }
+            let mut app_resources = Vec::new();
+            collect_app_resources(&project.dir, "resources", &mut app_resources);
+            for (rel, path) in app_resources {
+                if rel.starts_with("resources/locale/") {
+                    continue;
+                }
+                // Keep multi-megabyte data assets (e.g. shareware IWADs) out of
+                // the app package; they stay available as image resources.
+                let too_big = std::fs::metadata(&path)
+                    .map(|m| m.len() > 1024 * 1024)
+                    .unwrap_or(false);
+                if too_big {
+                    continue;
+                }
+                cmd.arg("--add").arg(format!("{}={}", rel, path.display()));
             }
         } else {
             cmd.arg(&project.dir);
