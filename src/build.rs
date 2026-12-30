@@ -33,6 +33,17 @@ pub fn build_kernel(cfg: &Config, disc: &Discovery) -> Result<bool> {
         let dst = cfg.neodos_root.join("kernel.elf");
         if src.exists() {
             std::fs::copy(&src, &dst).context("Failed to copy kernel ELF")?;
+            // The boot image and base update package use the stripped ELF
+            // (~5.5 MB vs ~49 MB with DWARF); the target/ copy keeps symbols
+            // for debugging. `.neodos.boot` is a non-debug section and stays.
+            let strip = std::process::Command::new("objcopy")
+                .args(["--strip-debug"])
+                .arg(&dst)
+                .status();
+            match strip {
+                Ok(st) if st.success() => {}
+                _ => println!("  [!] objcopy --strip-debug unavailable; keeping debug sections"),
+            }
             println!("{} Kernel ELF: {} ({})", "[✓]".bold().green(), dst.display(), report::fmt_size(std::fs::metadata(&dst)?.len()));
         }
     }
@@ -293,6 +304,10 @@ pub fn build_all(cfg: &Config, disc: &Discovery) -> Result<BuildReport> {
     Ok(BuildReport { kernel, bootloader, user_bins, nxl_libs, nem_drivers, duration })
 }
 
+fn file_name_of(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
 pub struct NxpProject {
     pub name: String,
     pub dir: std::path::PathBuf,
@@ -379,6 +394,11 @@ pub fn build_nxp_packages(cfg: &Config, _disc: &Discovery, all: bool, name: Opti
         let meta: toml::Value = toml::from_str(&std::fs::read_to_string(&toml_path)?)?;
         let pkg_name = meta.get("name").and_then(|v| v.as_str()).unwrap_or(&project.name).to_string();
         let pkg_version = meta.get("version").and_then(|v| v.as_str()).unwrap_or("1.0.0").to_string();
+        let deps: Vec<String> = meta
+            .get("deps")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
         let nxp_output = packages_dir.join(format!("{}.nxp", project.name));
         println!("  building package {} {} -> {}", pkg_name, pkg_version, nxp_output.display());
 
@@ -412,6 +432,19 @@ pub fn build_nxp_packages(cfg: &Config, _disc: &Discovery, all: bool, name: Opti
             cmd.arg(&pkg_version);
             cmd.arg(&nxp_output);
             cmd.arg("--manifest").arg(&toml_path);
+        }
+        if let Some(artifact) = meta.get("artifact").and_then(|v| v.as_str()) {
+            let src = project.dir.join(artifact);
+            let src = std::fs::canonicalize(&src)
+                .with_context(|| format!("missing artifact for {}: {}", project.name, src.display()))?;
+            let dest = meta
+                .get("file")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| file_name_of(artifact));
+            cmd.arg("--add").arg(format!("{}={}", dest, src.display()));
+        }
+        for dep in &deps {
+            cmd.arg("--dep").arg(dep);
         }
         if let Some(key) = &sign_key {
             cmd.arg("--sign-key").arg(key);

@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.10.0 (2026-12-29)
+
+### Added
+
+- **NXP dependency and NXL artifact support:** `neopkg.toml` `deps` arrays are
+  passed to `nxpbuild --dep`; package projects may point at a root-built NXL
+  via `artifact`/`file` (used by the versioned `packages/nxl-*` packages).
+
+- **A/B kernel slots in the image:** copy a stripped `kernel.elf` into the ESP.
+  The builder strips DWARF from the image copy (~49 MB -> 5.5 MB; target keeps
+  symbols), preallocates both 16 MiB slots (`kernel.elf`, `kernelb.elf`), and
+  writes the initial 64-byte `slot.cfg` (`ACTIVE=A`, `TRIES=3`).
+
 ## v0.9.0 (2026-12-29)
 
 ### Added
