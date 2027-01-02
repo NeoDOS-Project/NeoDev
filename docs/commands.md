@@ -139,6 +139,13 @@ neodev clean [--all] [--kernel] [--bootloader] [--userbin]
              [--nxl] [--nem] [--images]
 ```
 
+`--nem` (also included in `--all`) removes every `nem_drivers_<PID>` directory
+left by previous `neodev` runs under the system temporary directory
+(`std::env::temp_dir()`), not only the current process's PID. Only real
+directories named `nem_drivers_` followed by digits are removed: regular
+files, symlinks and other names are left untouched. If a NEM directory cannot
+be removed, `neodev clean` exits non-zero instead of ignoring the error.
+
 ## VM Management
 
 ```text
