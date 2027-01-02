@@ -10,6 +10,7 @@ mod neodisk_test;
 mod nem;
 mod nem_elf;
 mod nem_pack;
+mod nlt_layout;
 mod nxe_meta;
 mod rdp;
 mod report;

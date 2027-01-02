@@ -734,7 +734,7 @@ pub(crate) fn collect_files(cfg: &Config, disc: &Discovery) -> Result<Vec<FileEn
     ];
     let tools_nxe = &[
         "kill", "pri", "fsck", "ndreg", "loadnem", "progress",
-        "neotop", "dhcpd", "netcfg", "netapplier", "netd", "ipconfig", "cpuinfo", "neolocale", "neocfg", "dhcptest",
+        "neotop", "dhcpd", "netcfg", "netapplier", "netd", "ipconfig", "cpuinfo", "neocfg", "dhcptest",
         "nslookup", "ntpd", "snapshot", "tcptest", "netsrv", "netcli", "neocurl", "httptest", "uptime", "keyread",
         // Moved out of /Programs to keep its single leaf within capacity.
         // The shell PATH includes System/Tools, so they stay discoverable.
@@ -924,61 +924,54 @@ pub(crate) fn collect_files(cfg: &Config, disc: &Discovery) -> Result<Vec<FileEn
         }
     }
 
-    let locale_dir = root.join("data/locale");
-    if cfg.pack_locale_catalogs && locale_dir.exists() {
-        if let Ok(lang_entries) = std::fs::read_dir(&locale_dir) {
-            for lang_entry in lang_entries.flatten() {
-                let lang_path = lang_entry.path();
-                if !lang_path.is_dir() { continue; }
-                let lang_name = match lang_path.file_name().and_then(|n| n.to_str()) { Some(n) => n, None => continue };
-
-                // Collect this language's NLTs (sorted) so a leaf overflow is
-                // deterministic and rebalanceable.
-                let mut nlts: Vec<(String, Vec<u8>)> = Vec::new();
-                if let Ok(nlt_entries) = std::fs::read_dir(&lang_path) {
-                    for nlt_entry in nlt_entries.flatten() {
-                        let p = nlt_entry.path();
-                        if p.extension().and_then(|e| e.to_str()) != Some("nlt") { continue; }
-                        let content = match std::fs::read(&p) { Ok(c) => c, Err(_) => continue };
-                        let fname = match p.file_name().and_then(|n| n.to_str()) { Some(n) => n.to_string(), None => continue };
-                        nlts.push((fname, content));
-                    }
+    if cfg.pack_locale_catalogs {
+        for (lang_name, lang_path) in crate::nlt_layout::compiled_locale_dirs(root) {
+            // Collect this language's NLTs (sorted) so a leaf overflow is
+            // deterministic and rebalanceable.
+            let mut nlts: Vec<(String, Vec<u8>)> = Vec::new();
+            if let Ok(nlt_entries) = std::fs::read_dir(&lang_path) {
+                for nlt_entry in nlt_entries.flatten() {
+                    let p = nlt_entry.path();
+                    if p.extension().and_then(|e| e.to_str()) != Some("nlt") { continue; }
+                    let content = match std::fs::read(&p) { Ok(c) => c, Err(_) => continue };
+                    let fname = match p.file_name().and_then(|n| n.to_str()) { Some(n) => n.to_string(), None => continue };
+                    nlts.push((fname, content));
                 }
-                nlts.sort_by(|a, b| a.0.cmp(&b.0));
-
-                // A single NE2 leaf holds ~28 NLTs, but a language has ~47.  The
-                // i18n loader already consults `{lang}`, then `{lang-only}`, then
-                // `en-US`, so distribute the sorted NLTs across the two dirs that
-                // language resolves against.  No format or i18n change required,
-                // and no NLT is dropped.
-                let mut loc_dirs: Vec<String> = vec![lang_name.to_string()];
-                if let Some(dash) = lang_name.find('-') {
-                    loc_dirs.push(lang_name[..dash].to_string());
-                }
-
-                let mut bucket: Vec<(String, Vec<u8>)> = Vec::new();
-                let mut bucket_bytes = 8usize; // leaf header
-                let mut dir_idx = 0usize;
-                for (fname, content) in nlts {
-                    let entry_size = 4 + fname.len() + DIRENTRY_SIZE;
-                    if bucket_bytes + entry_size > BLOCK_SIZE {
-                        push_locale_bucket(&mut files, &loc_dirs, dir_idx, &mut bucket);
-                        dir_idx += 1;
-                        if dir_idx >= loc_dirs.len() {
-                            anyhow::bail!(
-                                "NE2 locale '{}' needs more than {} leaves ({} NLTs). \
-                                 Multi-block directory support is not implemented.",
-                                lang_name, loc_dirs.len(),
-                                std::fs::read_dir(&lang_path).map(|d| d.count()).unwrap_or(0)
-                            );
-                        }
-                        bucket_bytes = 8;
-                    }
-                    bucket_bytes += entry_size;
-                    bucket.push((fname, content));
-                }
-                push_locale_bucket(&mut files, &loc_dirs, dir_idx, &mut bucket);
             }
+            nlts.sort_by(|a, b| a.0.cmp(&b.0));
+
+            // A single NE2 leaf holds ~28 NLTs, but a language has ~47.  The
+            // i18n loader already consults `{lang}`, then `{lang-only}`, then
+            // `en-US`, so distribute the sorted NLTs across the two dirs that
+            // language resolves against.  No format or i18n change required,
+            // and no NLT is dropped.
+            let mut loc_dirs: Vec<String> = vec![lang_name.clone()];
+            if let Some(dash) = lang_name.find('-') {
+                loc_dirs.push(lang_name[..dash].to_string());
+            }
+
+            let mut bucket: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut bucket_bytes = 8usize; // leaf header
+            let mut dir_idx = 0usize;
+            for (fname, content) in nlts {
+                let entry_size = 4 + fname.len() + DIRENTRY_SIZE;
+                if bucket_bytes + entry_size > BLOCK_SIZE {
+                    push_locale_bucket(&mut files, &loc_dirs, dir_idx, &mut bucket);
+                    dir_idx += 1;
+                    if dir_idx >= loc_dirs.len() {
+                        anyhow::bail!(
+                            "NE2 locale '{}' needs more than {} leaves ({} NLTs). \
+                             Multi-block directory support is not implemented.",
+                            lang_name, loc_dirs.len(),
+                            std::fs::read_dir(&lang_path).map(|d| d.count()).unwrap_or(0)
+                        );
+                    }
+                    bucket_bytes = 8;
+                }
+                bucket_bytes += entry_size;
+                bucket.push((fname, content));
+            }
+            push_locale_bucket(&mut files, &loc_dirs, dir_idx, &mut bucket);
         }
     }
 

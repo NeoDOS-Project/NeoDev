@@ -100,7 +100,8 @@ pub struct Config {
     pub esp_size_mb: u64,
     pub neodos_size_mb: u64,
     pub gpt_padding_mb: u64,
-    /// Pack the base `data/locale` catalogs into the image. Disable when the
+    /// Pack compiled catalogs (`target/nlt`, or legacy `data/locale`) into the
+    /// image. Disable when the
     /// user binaries embed their catalogs with `libneodos::embed_catalogs!`.
     pub pack_locale_catalogs: bool,
     pub ovmf_code: PathBuf,
