@@ -19,6 +19,11 @@
 
 ### Fixed
 
+- Unit tests no longer require the cross-compilation target
+  `x86_64-unknown-none` to be installed on the host running `cargo test`
+  (`nem` test uses `x86_64-unknown-linux-gnu`), and the mock `VBoxManage`
+  tests retry transient `ETXTBSY` (`ExecutableFileBusy`) errors caused by
+  parallel test process forks.
 - `rustc` warnings for NEM drivers are no longer swallowed (previously hidden
   by `capture_output=True` in `build_nem.py`); `rustc` stderr/stdout are inherited.
 - Driver failures now fail `neodev build --nem` and `neodev build` (`--all`)

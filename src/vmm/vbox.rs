@@ -856,6 +856,28 @@ mod tests {
         std::fs::set_permissions(path, perms).unwrap();
     }
 
+    /// Call `convert_to_vdi_with` with a freshly written mock script, retrying
+    /// `ExecutableFileBusy` (ETXTBSY): while parallel tests fork, a child from
+    /// another test can briefly inherit an open write fd to the script and keep
+    /// it open until its own execve closes CLOEXEC descriptors.
+    #[cfg(unix)]
+    fn convert_with_test_script(script: &Path, raw: &Path, vdi: &Path) -> Result<()> {
+        for _ in 0..100 {
+            match convert_to_vdi_with(script, raw, vdi) {
+                Err(err)
+                    if err.chain().any(|e| {
+                        e.downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::ExecutableFileBusy)
+                    }) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                other => return other,
+            }
+        }
+        convert_to_vdi_with(script, raw, vdi)
+    }
+
     #[cfg(unix)]
     #[test]
     fn conversion_failure_propagates_source_dest_and_output() {
@@ -866,7 +888,7 @@ mod tests {
         let script = dir.join("fake-VBoxManage");
         write_executable(&script, "#!/bin/sh\necho 'boom failure' >&2\nexit 3\n");
 
-        let err = convert_to_vdi_with(&script, &raw, &vdi).unwrap_err();
+        let err = convert_with_test_script(&script, &raw, &vdi).unwrap_err();
         let msg = format!("{:#}", err);
         assert!(msg.contains("disk_image.img"), "source image missing from error: {msg}");
         assert!(msg.contains("disk_image.vdi"), "destination VDI missing from error: {msg}");
@@ -893,7 +915,7 @@ mod tests {
         );
         write_executable(&script, &body);
 
-        convert_to_vdi_with(&script, &raw, &vdi).unwrap();
+        convert_with_test_script(&script, &raw, &vdi).unwrap();
         let logged = std::fs::read_to_string(&log).unwrap();
         assert!(logged.contains(&*raw.to_string_lossy()), "raw path lost: {logged}");
         assert!(logged.contains(&*vdi.to_string_lossy()), "vdi path lost: {logged}");
