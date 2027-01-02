@@ -30,8 +30,11 @@ lifecycle: compilation, disk image creation, VM execution, and automated testing
 |--------|---------------|
 | `main.rs` | CLI definition (clap), command dispatch, NeoDOS path resolution |
 | `config.rs` | Layered configuration loading (global → project → explicit → env) |
-| `discovery.rs` | Auto-detect NeoDOS projects (kernel, bootloader, user bins, NXL, NEM, tools) |
-| `build.rs` | Compile kernel, bootloader, user binaries, NXL libraries, NEM drivers, NLT files |
+| `discovery.rs` | Auto-detect NeoDOS projects (kernel, bootloader, user bins, NXL, NEM via `[package.metadata.nem]`, tools) |
+| `build.rs` | Compile kernel, bootloader, user binaries, NXL libraries, NLT files; NEM orchestration |
+| `nem.rs` | NEM driver config (`[package.metadata.nem]`), `rustc` compilation (warnings shown live), per-category output and image sources |
+| `nem_elf.rs` | Minimal ELF64 `ET_REL` reader (section concatenation by `sh_addralign`, symbols, RELA relocations) |
+| `nem_pack.rs` | In-process NEM v3 packer (`.o` ELF → `.nem` binary, byte-identical to the retired `nem-pack.py`) |
 | `image.rs` | Generate NE2 filesystem, FAT32 ESP, unified GPT disk image |
 | `run.rs` | Coordinate VM execution with selected backend |
 | `test_.rs` | Run NeoTest suite in headless VM, parse serial output for results |

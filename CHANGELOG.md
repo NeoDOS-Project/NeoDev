@@ -1,5 +1,35 @@
 # Changelog
 
+## v0.13.0 (2027-01-02)
+
+### Added
+
+- **Native NEM v3 compiler and packer:** `neodev build --nem` compiles drivers
+  directly with `rustc` and packs them into `.nem` inside NeoDev (`nem.rs`,
+  `nem_elf.rs`, `nem_pack.rs`), replacing `build_nem.py` and `nem-pack.py`.
+  NEM drivers are discovered from `drivers/*/Cargo.toml` with a
+  `[package.metadata.nem]` table; `rustup target add` runs in each driver's
+  directory so per-driver `rust-toolchain.toml` files are honored.
+
+### Changed
+
+- Image packaging (`collect_files`) packs every discovered NEM driver (BOOT,
+  SYSTEM and DEMAND categories) instead of a hardcoded list of nine names,
+  preferring fresh per-run output over `data/nem_bin` fallbacks.
+
+### Fixed
+
+- Unit tests no longer require the cross-compilation target
+  `x86_64-unknown-none` to be installed on the host running `cargo test`
+  (`nem` test uses `x86_64-unknown-linux-gnu`), and the mock `VBoxManage`
+  tests retry transient `ETXTBSY` (`ExecutableFileBusy`) errors caused by
+  parallel test process forks.
+- `rustc` warnings for NEM drivers are no longer swallowed (previously hidden
+  by `capture_output=True` in `build_nem.py`); `rustc` stderr/stdout are inherited.
+- Driver failures now fail `neodev build --nem` and `neodev build` (`--all`)
+  (exit code 1) and abort image builds instead of silently falling back to stale `data/nem_bin` binaries or
+  leaving a stale `.nem` behind after a failed rebuild.
+
 ## v0.12.0 (2026-12-30)
 
 ### Added

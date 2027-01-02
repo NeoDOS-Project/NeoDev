@@ -41,7 +41,7 @@ pub fn clean(cfg: &Config, disc: &Discovery, opts: &CleanOptions) -> Result<()> 
     }
 
     if opts.should_clean(opts.nem) || opts.all {
-        let nem_dir = format!("/tmp/nem_drivers_{}", std::process::id());
+        let nem_dir = crate::nem::out_root();
         let _ = std::fs::remove_dir_all(&nem_dir);
     }
 

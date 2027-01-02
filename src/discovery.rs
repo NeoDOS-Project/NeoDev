@@ -126,17 +126,21 @@ fn find_nem_drivers(root: &Path) -> Vec<Project> {
     }
     let mut drivers = vec![];
     for entry in WalkDir::new(&drivers_dir).max_depth(2).into_iter().filter_map(|e| e.ok()) {
-        if entry.file_name() == "build_nem.py" {
-            if let Some(parent) = entry.path().parent() {
-                let name = parent.file_name().unwrap_or_default().to_string_lossy().to_string();
-                if !name.is_empty() {
-                    drivers.push(Project {
-                        name,
-                        kind: ProjectKind::NemDriver,
-                        path: parent.to_path_buf(),
-                        cargo_toml: None,
-                    });
-                }
+        if entry.file_name() != "Cargo.toml" {
+            continue;
+        }
+        if !matches!(crate::nem::NemConfig::from_manifest(entry.path()), Ok(Some(_))) {
+            continue;
+        }
+        if let Some(parent) = entry.path().parent() {
+            let name = parent.file_name().unwrap_or_default().to_string_lossy().to_string();
+            if !name.is_empty() {
+                drivers.push(Project {
+                    name,
+                    kind: ProjectKind::NemDriver,
+                    path: parent.to_path_buf(),
+                    cargo_toml: Some(entry.path().to_path_buf()),
+                });
             }
         }
     }

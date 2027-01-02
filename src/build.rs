@@ -173,61 +173,29 @@ pub fn build_nxl_libs(disc: &Discovery) -> Result<Vec<(String, bool)>> {
 }
 
 pub fn build_nem_drivers(disc: &Discovery) -> Result<Vec<(String, bool)>> {
-    let start = Instant::now();
-    println!("{} Building NEM drivers...", "[*]".bold().cyan());
-
-    let mut results = vec![];
-    for project in &disc.nem_drivers {
-        print!("  {:20} ", project.name);
-        std::io::Write::flush(&mut std::io::stdout())?;
-
-        let nem_dir = format!("/tmp/nem_drivers_{}", std::process::id());
-        let output_dir = match project.name.as_str() {
-            "ps2mouse" | "rtc" | "serial" => format!("{}/BOOT", nem_dir),
-            _ => format!("{}/SYSTEM", nem_dir),
-        };
-        std::fs::create_dir_all(&output_dir)?;
-
-        let status = Command::new("python3")
-            .arg(project.path.join("build_nem.py"))
-            .arg(&output_dir)
-            .current_dir(&project.path)
-            .status()
-            .with_context(|| format!("Failed to build NEM driver {}", project.name))?;
-
-        let ok = status.success();
-        if ok {
-            let nem_file = format!("{}/{}.nem", output_dir, project.name);
-            if std::path::Path::new(&nem_file).exists() {
-                println!("{} [OK] ({})", "[✓]".bold().green(), report::fmt_size(std::fs::metadata(&nem_file)?.len()));
-            } else {
-                println!("{} [OK]", "[✓]".bold().green());
-            }
-        } else {
-            println!("{}", "[FAIL]".bold().red());
-        }
-        results.push((project.name.clone(), ok));
-    }
-    let elapsed = start.elapsed().as_secs_f64();
-    println!("{} NEM drivers built in {:.1}s", "[✓]".bold().green(), elapsed);
-    Ok(results)
+    crate::nem::build_drivers(disc, &crate::nem::out_root())
 }
 
 /// Ensure NEM drivers are built into this process's per-run output directory.
 ///
-/// The image builder reads drivers from `/tmp/nem_drivers_<pid>` and silently
-/// falls back to the gitignored `data/nem_bin/**` copies when that directory is
-/// absent. Those fallback copies can be arbitrarily stale, so an image that is
-/// allowed to build must never rely on them (NeoDOS #491: a stale `rtc.nem`
-/// without `EVENT_RTC_WRITE` support). Idempotent within a process.
+/// The image builder prefers fresh per-process `.nem` files and only falls
+/// back to `data/nem_bin/**` when drivers were not rebuilt (`--no-build`).
+/// An image build that asks for drivers must fail rather than silently package
+/// stale drivers (NeoDOS #491). Idempotent within a process.
 pub fn ensure_nem_drivers(disc: &Discovery) -> Result<()> {
-    let nem_dir = format!("/tmp/nem_drivers_{}", std::process::id());
-    let has_boot = std::path::Path::new(&nem_dir).join("BOOT").exists();
-    let has_system = std::path::Path::new(&nem_dir).join("SYSTEM").exists();
-    if has_boot || has_system {
+    let out = crate::nem::out_root();
+    if crate::nem::all_outputs_exist(disc, &out) {
         return Ok(());
     }
-    let _ = build_nem_drivers(disc)?;
+    let results = build_nem_drivers(disc)?;
+    let failed: Vec<&str> = results
+        .iter()
+        .filter(|(_, ok)| !*ok)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if !failed.is_empty() {
+        anyhow::bail!("NEM driver build failed: {}", failed.join(", "));
+    }
     Ok(())
 }
 

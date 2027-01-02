@@ -273,9 +273,9 @@ fn read_u64_le(buf: &[u8], off: usize) -> u64 {
     lo | (hi << 32)
 }
 
-struct FileEntry {
-    name: String,
-    content: Vec<u8>,
+pub(crate) struct FileEntry {
+    pub(crate) name: String,
+    pub(crate) content: Vec<u8>,
     mode: u16,
     is_dir: bool,
 }
@@ -288,14 +288,7 @@ pub fn build_ne2_image(cfg: &Config, disc: &Discovery, output: &Path, label: &st
     // /tmp/nem_drivers_<pid> output instead of the gitignored data/nem_bin/**
     // fallback (NeoDOS #491).
     if build_drivers {
-        if let Err(err) = crate::build::ensure_nem_drivers(disc) {
-            eprintln!(
-                "{} Could not build NEM drivers: {:#}. Falling back to any existing \
-                 data/nem_bin output, which may be stale.",
-                "[!]".bold().yellow(),
-                err
-            );
-        }
+        crate::build::ensure_nem_drivers(disc)?;
     }
     let files = collect_files(cfg, disc)?;
 
@@ -685,7 +678,7 @@ fn collect_zone_files(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>)
     Ok(())
 }
 
-fn collect_files(cfg: &Config, disc: &Discovery) -> Result<Vec<FileEntry>> {
+pub(crate) fn collect_files(cfg: &Config, disc: &Discovery) -> Result<Vec<FileEntry>> {
     let mut files: Vec<FileEntry> = vec![];
     let root = &cfg.neodos_root;
 
@@ -1006,18 +999,10 @@ fn collect_files(cfg: &Config, disc: &Discovery) -> Result<Vec<FileEntry>> {
         ),
     }
 
-    let nem_dir = format!("/tmp/nem_drivers_{}", std::process::id());
-    let boot_drivers = &["ps2mouse", "rtc", "serial"];
-    let sys_drivers = &["acpi", "pci", "ata", "ahci", "e1000", "virtio-blk"];
-    for nem_name in boot_drivers.iter().chain(sys_drivers) {
-        let cat = if boot_drivers.contains(nem_name) { "BOOT" } else { "SYSTEM" };
-        let p = Path::new(&nem_dir).join(cat).join(format!("{}.nem", nem_name));
-        let fallback = root.join("data").join("nem_bin").join(cat).join(format!("{}.nem", nem_name));
-        let path = if p.exists() { &p } else { &fallback };
-        if path.exists() {
-            let content = std::fs::read(path)?;
-            files.push(FileEntry { name: format!("/NeoDOS/System/drivers/{}.nem", nem_name), content, mode: MODE_FILE | PERM_R, is_dir: false });
-        }
+    let nem_sources = crate::nem::image_driver_sources(root, disc, &crate::nem::out_root())?;
+    for (vfs_name, path) in nem_sources {
+        let content = std::fs::read(&path)?;
+        files.push(FileEntry { name: vfs_name, content, mode: MODE_FILE | PERM_R, is_dir: false });
     }
 
     Ok(files)

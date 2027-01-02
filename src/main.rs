@@ -7,6 +7,9 @@ mod discovery;
 mod durability;
 mod image;
 mod neodisk_test;
+mod nem;
+mod nem_elf;
+mod nem_pack;
 mod nxe_meta;
 mod rdp;
 mod report;
@@ -494,6 +497,13 @@ fn cmd_build(
     if all || (!kernel && !bootloader && !userbin && !nxl && !nem && !quick) {
         let report = build::build_all(cfg, disc)?;
         report::print_build_report(&report);
+        let failed_nem: Vec<&str> = report.nem_drivers.iter()
+            .filter(|(_, ok)| !*ok)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !failed_nem.is_empty() {
+            anyhow::bail!("NEM driver build failed: {}", failed_nem.join(", "));
+        }
         if image && report.bootloader.unwrap_or(false) {
             cmd_image(cfg, disc, &cfg.neodos_root.join("disk_image.img"),
                       None, neodos_size, neodos_blocks, "NEODOS", true,
@@ -532,7 +542,16 @@ fn cmd_build(
         let _ = build::build_user_bins(cfg, disc)?;
     }
     if nxl { let _ = build::build_nxl_libs(disc)?; }
-    if nem { let _ = build::build_nem_drivers(disc)?; }
+    if nem {
+        let results = build::build_nem_drivers(disc)?;
+        let failed: Vec<&str> = results.iter()
+            .filter(|(_, ok)| !*ok)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !failed.is_empty() {
+            anyhow::bail!("NEM driver build failed: {}", failed.join(", "));
+        }
+    }
 
     if image && kernel_ok && bl_ok {
         // #21: refresh image build inputs (NLT + NEM drivers) so partial builds
