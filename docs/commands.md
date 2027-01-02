@@ -30,6 +30,20 @@ neodev build [--kernel] [--bootloader] [--userbin] [--nxl] [--nem]
 | `--neodos-size` | `[project] neodos_size_mb` | NeoDOS partition size in MB |
 | `--neodos-blocks` | `neodos_size * 256` | NE2 filesystem blocks (4 KB each) |
 
+### Exit status and failure handling
+
+`neodev build` (default/`--all`, `--quick` and selective `--kernel`/`--bootloader`/
+`--userbin`/`--nxl`/`--nem` flags) exits non-zero when any requested component
+fails to build **or** when `cargo` exits 0 but the expected output binary was not
+produced (`kernel.elf`, `bootloader.efi`, `.nxe`, `.nxl`). Failures print
+`BUILD FAILED` in the build report (and in the error message) instead of
+returning exit code 0.
+
+`--image` never runs after a failed requested build: a stale `kernel.elf` or
+`bootloader.efi` from an earlier build is never packaged after a failure.
+`neodev image` without `--no-build` also propagates NLT/kernel/bootloader build
+errors and fails if `kernel.elf` or `bootloader.efi` are missing after building.
+
 ### NEM drivers (`--nem`)
 
 NEM driver crates live in `drivers/<dir>/` and are discovered through their
