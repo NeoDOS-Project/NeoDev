@@ -23,12 +23,30 @@ neodev build [--kernel] [--bootloader] [--userbin] [--nxl] [--nem]
 | `--bootloader` | false | Build bootloader only |
 | `--userbin` | false | Build user binaries |
 | `--nxl` | false | Build NXL libraries |
-| `--nem` | false | Build NEM drivers |
+| `--nem` | false | Build and pack NEM drivers natively (`rustc` + built-in NEM v3 packer) |
 | `--all` | false | Build all (default if no flags) |
 | `--quick` | false | Kernel + bootloader only |
 | `--image` | false | Generate disk image after build |
 | `--neodos-size` | `[project] neodos_size_mb` | NeoDOS partition size in MB |
 | `--neodos-blocks` | `neodos_size * 256` | NE2 filesystem blocks (4 KB each) |
+
+### NEM drivers (`--nem`)
+
+NEM driver crates live in `drivers/<dir>/` and are discovered through their
+`Cargo.toml` `[package.metadata.nem]` table (no `build_nem.py` or Python packer
+is invoked). NeoDev compiles the driver with `rustc` inheriting stdout/stderr,
+so compiler warnings are always printed. It then packs the object file into
+NEM v3 in-process and writes `<tmp>/nem_drivers_<pid>/<BOOT|SYSTEM|DEMAND>/<name>.nem`.
+
+- Optional keys: `name` (default: directory name), `category` (`"boot"`, `"system"`
+  (default), `"demand"`, or `0`..`2`), `driver-type` (default `2`), `abi-min` (`1`),
+  `abi-target` (`1`), `abi-max` (`2`), `flags` (`0`), `target`
+  (`"x86_64-unknown-none"`), `src` (`[lib].path` or `src/lib.rs`).
+- `neodev build --nem` exits non-zero if any driver fails to compile or pack.
+- Image builds rebuild NEM drivers first (`ensure_nem_drivers`) and package every
+  discovered driver into `/NeoDOS/System/drivers/<name>.nem` (falling back to
+  `data/nem_bin/<CAT>/<name>.nem` only when `--no-build` is used and no fresh file
+  exists). Any driver build failure aborts the image build.
 
 ## Image
 
