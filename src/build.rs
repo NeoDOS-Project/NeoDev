@@ -17,6 +17,41 @@ pub struct BuildReport {
     pub duration: std::time::Duration,
 }
 
+impl BuildReport {
+    /// Human-readable list of failed components. In `build_all` reports,
+    /// `None` for kernel/bootloader means the build step returned an error
+    /// (`.ok()` collapsed `Result<bool>`), which is also a failure.
+    pub fn failures(&self) -> Vec<String> {
+        let mut failures = Vec::new();
+        match self.kernel {
+            Some(true) => {}
+            Some(false) => failures.push("kernel".to_string()),
+            None => failures.push("kernel (build error)".to_string()),
+        }
+        match self.bootloader {
+            Some(true) => {}
+            Some(false) => failures.push("bootloader".to_string()),
+            None => failures.push("bootloader (build error)".to_string()),
+        }
+        for (kind, items) in [
+            ("userbin", &self.user_bins),
+            ("nxl", &self.nxl_libs),
+            ("nem", &self.nem_drivers),
+        ] {
+            for (name, ok) in items {
+                if !ok {
+                    failures.push(format!("{kind}:{name}"));
+                }
+            }
+        }
+        failures
+    }
+
+    pub fn is_success(&self) -> bool {
+        self.failures().is_empty()
+    }
+}
+
 pub fn build_kernel(cfg: &Config, disc: &Discovery) -> Result<bool> {
     let kernel = disc.kernel.as_ref().context("Kernel project not found")?;
     let start = Instant::now();
@@ -28,11 +63,14 @@ pub fn build_kernel(cfg: &Config, disc: &Discovery) -> Result<bool> {
         .status()
         .context("Failed to run cargo build for kernel")?;
 
-    let ok = status.success();
+    let mut ok = status.success();
     if ok {
         let src = kernel.path.join("target").join(&cfg.kernel_target).join("release").join("neodos_kernel");
         let dst = cfg.neodos_root.join("kernel.elf");
-        if src.exists() {
+        if !src.exists() {
+            eprintln!("  {} Kernel binary not found at {}", "[✗]".bold().red(), src.display());
+            ok = false;
+        } else {
             std::fs::copy(&src, &dst).context("Failed to copy kernel ELF")?;
             // The boot image and base update package use the stripped ELF
             // (~5.5 MB vs ~49 MB with DWARF); the target/ copy keeps symbols
@@ -64,11 +102,14 @@ pub fn build_bootloader(cfg: &Config, disc: &Discovery) -> Result<bool> {
         .status()
         .context("Failed to run cargo build for bootloader")?;
 
-    let ok = status.success();
+    let mut ok = status.success();
     if ok {
         let src = bl.path.join("target").join(&cfg.bootloader_target).join("release").join("neodos_bootloader.efi");
         let dst = cfg.neodos_root.join("bootloader.efi");
-        if src.exists() {
+        if !src.exists() {
+            eprintln!("  {} Bootloader binary not found at {}", "[✗]".bold().red(), src.display());
+            ok = false;
+        } else {
             std::fs::copy(&src, &dst).context("Failed to copy bootloader EFI")?;
             println!("{} Bootloader: {} ({})", "[✓]".bold().green(), dst.display(), report::fmt_size(std::fs::metadata(&dst)?.len()));
         }
@@ -99,12 +140,11 @@ pub fn build_user_bins(cfg: &Config, disc: &Discovery) -> Result<Vec<(String, bo
             .status()
             .with_context(|| format!("Failed to build {}", project.name))?;
 
-        let ok = status.success();
+        let mut ok = status.success();
         if ok {
             let src = project.path.join("target").join("x86_64-unknown-none").join("release").join(&project.name);
             let dst = project.path.parent().unwrap().join(format!("{}.nxe", project.name));
             if src.exists() {
-                std::fs::copy(&src, &dst)?;
                 // `.note.neodos` comes from Cargo.toml, never from hand-kept
                 // constants (NeoDOS #86). The note lives outside every PT_LOAD,
                 // so the kernel loader does not see it.
@@ -112,19 +152,34 @@ pub fn build_user_bins(cfg: &Config, disc: &Discovery) -> Result<Vec<(String, bo
                     .cargo_toml
                     .clone()
                     .unwrap_or_else(|| project.path.join("Cargo.toml"));
-                match nxe_meta::inject_manifest(&dst, &manifest, &arch)? {
-                    Some(outcome) => println!("{} [{}]", "[OK]".bold().green(), outcome),
-                    None => println!("{} [metadata disabled]", "[OK]".bold().green()),
+                let res: Result<String> = (|| {
+                    std::fs::copy(&src, &dst)?;
+                    Ok(match nxe_meta::inject_manifest(&dst, &manifest, &arch)? {
+                        Some(outcome) => format!("[{outcome}]"),
+                        None => "[metadata disabled]".to_string(),
+                    })
+                })();
+                match res {
+                    Ok(msg) => println!("{} {}", "[OK]".bold().green(), msg),
+                    Err(err) => {
+                        println!("{} [FAIL: {err:#}]", "[✗]".bold().red());
+                        ok = false;
+                    }
                 }
             } else {
                 println!("{} [binary not found]", "[FAIL]".bold().red());
+                ok = false;
             }
         } else {
             println!("{}", "[FAIL]".bold().red());
         }
         results.push((project.name.clone(), ok));
     }
-    println!("{} User binaries built in {:.1}s", "[✓]".bold().green(), start.elapsed().as_secs_f64());
+    if results.iter().all(|(_, ok)| *ok) {
+        println!("{} User binaries built in {:.1}s", "[✓]".bold().green(), start.elapsed().as_secs_f64());
+    } else {
+        println!("{} User binary build finished with failures in {:.1}s", "[✗]".bold().red(), start.elapsed().as_secs_f64());
+    }
     Ok(results)
 }
 
@@ -143,7 +198,7 @@ pub fn build_nxl_libs(disc: &Discovery) -> Result<Vec<(String, bool)>> {
             .status()
             .with_context(|| format!("Failed to build NXL {}", project.name))?;
 
-        let ok = status.success();
+        let mut ok = status.success();
         if ok {
             let bin_name = project.path.file_name().unwrap_or_default().to_string_lossy().to_string();
             let src = project.path.join("target").join("x86_64-unknown-none").join("release").join(&bin_name);
@@ -157,10 +212,16 @@ pub fn build_nxl_libs(disc: &Discovery) -> Result<Vec<(String, bool)>> {
             };
             let dst = project.path.parent().unwrap().join(&nxl_name);
             if src.exists() {
-                std::fs::copy(&src, &dst)?;
-                println!("{} [OK] ({})", "[✓]".bold().green(), report::fmt_size(std::fs::metadata(&dst)?.len()));
+                match std::fs::copy(&src, &dst) {
+                    Ok(_) => println!("{} [OK] ({})", "[✓]".bold().green(), report::fmt_size(std::fs::metadata(&dst)?.len())),
+                    Err(err) => {
+                        println!("{} [FAIL - copy failed: {err}]", "[✗]".bold().red());
+                        ok = false;
+                    }
+                }
             } else {
                 println!("{} [FAIL - binary not found]", "[✗]".bold().red());
+                ok = false;
             }
         } else {
             println!("{}", "[FAIL]".bold().red());
@@ -168,7 +229,11 @@ pub fn build_nxl_libs(disc: &Discovery) -> Result<Vec<(String, bool)>> {
         results.push((project.name.clone(), ok));
     }
     let elapsed = start.elapsed().as_secs_f64();
-    println!("{} NXL libraries built in {:.1}s", "[✓]".bold().green(), elapsed);
+    if results.iter().all(|(_, ok)| *ok) {
+        println!("{} NXL libraries built in {:.1}s", "[✓]".bold().green(), elapsed);
+    } else {
+        println!("{} NXL library build finished with failures in {:.1}s", "[✗]".bold().red(), elapsed);
+    }
     Ok(results)
 }
 
@@ -496,4 +561,52 @@ pub fn ensure_targets(cfg: &Config) -> Result<()> {
         }
     }
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok_report() -> BuildReport {
+        BuildReport {
+            kernel: Some(true),
+            bootloader: Some(true),
+            user_bins: vec![("neoshell".into(), true)],
+            nxl_libs: vec![("libneodos".into(), true)],
+            nem_drivers: vec![("acpi".into(), true)],
+            duration: std::time::Duration::from_millis(1),
+        }
+    }
+
+    #[test]
+    fn report_failures_empty_when_everything_succeeds() {
+        let r = ok_report();
+        assert!(r.is_success());
+        assert!(r.failures().is_empty());
+    }
+
+    #[test]
+    fn report_failures_cover_kernel_and_bootloader_statuses() {
+        let mut r = ok_report();
+        r.kernel = Some(false);
+        assert_eq!(r.failures(), vec!["kernel"]);
+        r = ok_report();
+        r.kernel = None;
+        assert!(!r.is_success());
+        assert!(r.failures()[0].starts_with("kernel"));
+        r = ok_report();
+        r.bootloader = Some(false);
+        assert_eq!(r.failures(), vec!["bootloader"]);
+        r.bootloader = None;
+        assert!(!r.is_success());
+    }
+
+    #[test]
+    fn report_failures_lists_each_failed_component_kind() {
+        let mut r = ok_report();
+        r.user_bins = vec![("a".into(), true), ("b".into(), false)];
+        r.nxl_libs = vec![("libmath".into(), false)];
+        r.nem_drivers = vec![("rtc".into(), false)];
+        assert_eq!(r.failures(), vec!["userbin:b", "nxl:libmath", "nem:rtc"]);
+        assert!(!r.is_success());
+    }
 }

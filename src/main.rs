@@ -484,6 +484,35 @@ fn resolve_neodos_root(cli_path: Option<PathBuf>) -> Result<PathBuf> {
     }
 }
 
+fn record_build_step(result: Result<bool>, label: &str, failures: &mut Vec<String>) {
+    match result {
+        Ok(true) => {}
+        Ok(false) => failures.push(label.to_string()),
+        Err(err) => failures.push(format!("{label} ({err:#})")),
+    }
+}
+
+fn record_build_items(result: Result<Vec<(String, bool)>>, label: &str, failures: &mut Vec<String>) {
+    match result {
+        Ok(items) => {
+            for (name, ok) in items {
+                if !ok {
+                    failures.push(format!("{label}:{name}"));
+                }
+            }
+        }
+        Err(err) => failures.push(format!("{label} ({err:#})")),
+    }
+}
+
+fn bail_if_failures(failures: Vec<String>) -> Result<()> {
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("BUILD FAILED: {}", failures.join(", "))
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // CLI dispatch: one flag per argument
 fn cmd_build(
     cfg: &config::Config, disc: &discovery::Discovery,
@@ -495,29 +524,30 @@ fn cmd_build(
     println!();
 
     if all || (!kernel && !bootloader && !userbin && !nxl && !nem && !quick) {
-        let report = build::build_all(cfg, disc)?;
+        let report = match build::build_all(cfg, disc) {
+            Ok(report) => report,
+            Err(err) => {
+                println!();
+                println!("{} BUILD FAILED", "[✗]".bold().red());
+                return Err(err);
+            }
+        };
         report::print_build_report(&report);
-        let failed_nem: Vec<&str> = report.nem_drivers.iter()
-            .filter(|(_, ok)| !*ok)
-            .map(|(name, _)| name.as_str())
-            .collect();
-        if !failed_nem.is_empty() {
-            anyhow::bail!("NEM driver build failed: {}", failed_nem.join(", "));
-        }
-        if image && report.bootloader.unwrap_or(false) {
+        bail_if_failures(report.failures())?;
+        if image {
             cmd_image(cfg, disc, &cfg.neodos_root.join("disk_image.img"),
                       None, neodos_size, neodos_blocks, "NEODOS", true,
                       enable_tests, enable_network_test)?;
-        } else if image {
-            println!("  {} Skipping image generation (build had failures)", "[!]".bold().yellow());
         }
         return Ok(());
     }
 
     if quick {
         build::ensure_targets(cfg)?;
-        build::build_kernel(cfg, disc)?;
-        build::build_bootloader(cfg, disc)?;
+        let mut failures = Vec::new();
+        record_build_step(build::build_kernel(cfg, disc), "kernel", &mut failures);
+        record_build_step(build::build_bootloader(cfg, disc), "bootloader", &mut failures);
+        bail_if_failures(failures)?;
         if image {
             // #21: `no_build = false` makes image generation refresh its build
             // inputs (NLT + NEM drivers) so a quick image never ships a stale
@@ -530,30 +560,29 @@ fn cmd_build(
     }
 
     build::ensure_targets(cfg)?;
-    let mut kernel_ok = true;
-    let mut bl_ok = true;
+    let mut failures = Vec::new();
 
-    if kernel { kernel_ok = build::build_kernel(cfg, disc).unwrap_or(false); }
-    if bootloader { bl_ok = build::build_bootloader(cfg, disc).unwrap_or(false); }
+    if kernel {
+        record_build_step(build::build_kernel(cfg, disc), "kernel", &mut failures);
+    }
+    if bootloader {
+        record_build_step(build::build_bootloader(cfg, disc), "bootloader", &mut failures);
+    }
     if userbin {
         // `embed_catalogs!` includes the generated .nlt at compile time, so
         // refresh them before building the NXEs.
-        let _ = build::compile_nlt_files(cfg);
-        let _ = build::build_user_bins(cfg, disc)?;
+        build::compile_nlt_files(cfg)?;
+        record_build_items(build::build_user_bins(cfg, disc), "userbin", &mut failures);
     }
-    if nxl { let _ = build::build_nxl_libs(disc)?; }
+    if nxl {
+        record_build_items(build::build_nxl_libs(disc), "nxl", &mut failures);
+    }
     if nem {
-        let results = build::build_nem_drivers(disc)?;
-        let failed: Vec<&str> = results.iter()
-            .filter(|(_, ok)| !*ok)
-            .map(|(name, _)| name.as_str())
-            .collect();
-        if !failed.is_empty() {
-            anyhow::bail!("NEM driver build failed: {}", failed.join(", "));
-        }
+        record_build_items(build::build_nem_drivers(disc), "nem", &mut failures);
     }
 
-    if image && kernel_ok && bl_ok {
+    bail_if_failures(failures)?;
+    if image {
         // #21: refresh image build inputs (NLT + NEM drivers) so partial builds
         // do not fall back to stale gitignored NEM drivers.
         cmd_image(cfg, disc, &cfg.neodos_root.join("disk_image.img"),
@@ -582,14 +611,25 @@ fn cmd_image(
 
     if !no_build {
         println!("  Compiling NLT translation files...");
-        let _ = build::compile_nlt_files(cfg);
+        build::compile_nlt_files(cfg)?;
 
         if !cfg.neodos_root.join("kernel.elf").exists()
             || !cfg.neodos_root.join("bootloader.efi").exists()
         {
             println!("  Building kernel and bootloader first...");
-            let _ = build::build_kernel(cfg, disc);
-            let _ = build::build_bootloader(cfg, disc);
+            if !build::build_kernel(cfg, disc)? {
+                anyhow::bail!("Kernel build failed");
+            }
+            if !build::build_bootloader(cfg, disc)? {
+                anyhow::bail!("Bootloader build failed");
+            }
+        }
+
+        for artifact in ["kernel.elf", "bootloader.efi"] {
+            let path = cfg.neodos_root.join(artifact);
+            if !path.is_file() {
+                anyhow::bail!("Required build artifact missing after build: {}", path.display());
+            }
         }
     }
 
@@ -1095,6 +1135,22 @@ mod tests {
         assert_eq!(net_mode_config_value(run::NetMode::Tap), "bridged");
         assert_eq!(net_mode_config_value(run::NetMode::Bridge), "bridged");
         assert_eq!(net_mode_config_value(run::NetMode::None), "none");
+    }
+
+    #[test]
+    fn build_step_and_item_recorders_capture_errors_and_false_flags() {
+        let mut failures = Vec::new();
+        record_build_step(Ok(true), "kernel", &mut failures);
+        record_build_step(Ok(false), "bootloader", &mut failures);
+        record_build_step(Err(anyhow::anyhow!("copy failed")), "kernel", &mut failures);
+        record_build_items(Ok(vec![("ok".into(), true), ("bad".into(), false)]), "userbin", &mut failures);
+        assert_eq!(failures.len(), 3);
+        assert_eq!(failures[0], "bootloader");
+        assert_eq!(failures[1], "kernel (copy failed)");
+        assert_eq!(failures[2], "userbin:bad");
+        assert!(bail_if_failures(Vec::new()).is_ok());
+        let err = bail_if_failures(failures).unwrap_err().to_string();
+        assert!(err.starts_with("BUILD FAILED:"));
     }
 
     #[test]

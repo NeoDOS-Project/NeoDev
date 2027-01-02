@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.13.1 (2027-01-02)
+
+### Fixed
+
+- `neodev build` (default/`--all`, `--quick` and selective modes) now exits
+  non-zero when kernel, bootloader, user binaries, NXL libraries or NEM drivers
+  fail to compile, and never generates `--image` after a failed build (NeoDev #45).
+- `build_kernel`, `build_bootloader`, `build_user_bins` and `build_nxl_libs` now
+  report failure when `cargo` exits 0 but the expected output binary is missing,
+  and no longer print green success summaries when some items failed.
+- Selective builds no longer discard errors from `compile_nlt_files` or turn
+  `Result` errors into silent `false` flags that still exit 0; `neodev image`
+  without `--no-build` propagates NLT/kernel/bootloader build failures and
+  verifies `kernel.elf` and `bootloader.efi` exist before packaging.
+
 ## v0.13.0 (2027-01-02)
 
 ### Added

@@ -24,16 +24,13 @@ pub fn print_build_report(report: &BuildReport) {
     println!("{}", "BUILD REPORT".bold());
     println!("{}", "=".repeat(60));
 
-    if let Some(ok) = report.kernel { println!("  {:<30} {}", "Kernel:", if ok { "[OK]".bold().green() } else { "[FAIL]".bold().red() }); }
-    if let Some(ok) = report.bootloader { println!("  {:<30} {}", "Bootloader:", if ok { "[OK]".bold().green() } else { "[FAIL]".bold().red() }); }
+    println!("  {:<30} {}", "Kernel:", if report.kernel == Some(true) { "[OK]".bold().green() } else { "[FAIL]".bold().red() });
+    println!("  {:<30} {}", "Bootloader:", if report.bootloader == Some(true) { "[OK]".bold().green() } else { "[FAIL]".bold().red() });
     print_component_results("User Binaries:", &report.user_bins);
     print_component_results("NXL Libraries:", &report.nxl_libs);
     print_component_results("NEM Drivers:", &report.nem_drivers);
 
-    let total_ok = report.kernel.unwrap_or(true) && report.bootloader.unwrap_or(true)
-        && report.user_bins.iter().all(|(_, ok)| *ok)
-        && report.nxl_libs.iter().all(|(_, ok)| *ok)
-        && report.nem_drivers.iter().all(|(_, ok)| *ok);
+    let total_ok = report.is_success();
 
     println!();
     if total_ok { println!("{} BUILD SUCCESSFUL", "[✓]".bold().green()); }
