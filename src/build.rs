@@ -281,7 +281,19 @@ fn collect_app_resources(root: &Path, rel: &str, out: &mut Vec<(String, PathBuf)
 }
 
 pub fn compile_nlt_files(cfg: &Config) -> Result<()> {
-    let nltc_path = cfg.neodos_root.join("tools").join("nltc");
+    use std::collections::BTreeMap;
+
+    let root = &cfg.neodos_root;
+    let sources = crate::nlt_layout::discover_nlt_sources(root);
+    if sources.is_empty() {
+        println!(
+            "  {} No NLT sources found (userbin/<app>/locale/<lang>.toml, tools/<app>/locale/<lang>.toml or data/locale/<lang>/<app>.toml)",
+            "[!]".bold().yellow()
+        );
+        return Ok(());
+    }
+
+    let nltc_path = root.join("tools").join("nltc");
     let nltc_bin = nltc_path.join("target").join("debug").join("nltc");
 
     if !nltc_bin.exists() {
@@ -295,41 +307,52 @@ pub fn compile_nlt_files(cfg: &Config) -> Result<()> {
             anyhow::bail!("nltc build failed");
         }
     }
-
-    let locale_dir = cfg.neodos_root.join("data").join("locale");
-    if !locale_dir.exists() {
-        println!("  {} No locale directory found at {}", "[!]".bold().yellow(), locale_dir.display());
-        return Ok(());
+    if !nltc_bin.is_file() {
+        anyhow::bail!("nltc binary not found at {}", nltc_bin.display());
     }
 
-    for entry in std::fs::read_dir(&locale_dir)? {
-        let entry = entry?;
-        let lang_dir = entry.path();
-        if !lang_dir.is_dir() { continue; }
-
-        let mut compiled = 0;
-        for file_entry in std::fs::read_dir(&lang_dir)? {
-            let file_entry = file_entry?;
-            let path = file_entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("toml") { continue; }
-
-            let mut output = path.to_path_buf();
-            output.set_extension("nlt");
-
-            let status = Command::new(&nltc_bin)
-                .args([path.to_str().unwrap(), output.to_str().unwrap()])
-                .status()
-                .with_context(|| format!("Failed to compile NLT: {}", path.display()))?;
-
-            if status.success() {
-                compiled += 1;
-            } else {
-                anyhow::bail!("NLT compilation failed for: {}", path.display());
-            }
+    let mut per_lang: BTreeMap<String, usize> = BTreeMap::new();
+    for src in &sources {
+        let output = crate::nlt_layout::compiled_nlt_path(root, &src.lang, &src.app);
+        if let Some(parent) = output.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create NLT output directory {}", parent.display()))?;
         }
-        if compiled > 0 {
-            println!("  {} NLT files compiled for {}", "[✓]".bold().green(), lang_dir.file_name().unwrap().to_string_lossy());
+
+        let status = Command::new(&nltc_bin)
+            .arg(&src.path)
+            .arg(&output)
+            .status()
+            .with_context(|| format!("Failed to run nltc for {}", src.path.display()))?;
+
+        if !status.success() || !output.is_file() {
+            anyhow::bail!(
+                "NLT compilation failed for: {} (status {}, output exists: {})",
+                src.path.display(),
+                status,
+                output.is_file()
+            );
         }
+
+        if src.legacy {
+            // Keep `data/locale/<lang>/<app>.nlt` alongside the TOML so older
+            // `embed_catalogs!` macros referencing that path still build.
+            let legacy_out = src.path.with_extension("nlt");
+            std::fs::copy(&output, &legacy_out).with_context(|| {
+                format!("Failed to copy legacy NLT to {}", legacy_out.display())
+            })?;
+        }
+        *per_lang.entry(src.lang.clone()).or_insert(0) += 1;
+    }
+
+    for (lang, count) in &per_lang {
+        println!(
+            "  {} NLT files compiled for {} ({} catalogs -> target/nlt/{})",
+            "[✓]".bold().green(),
+            lang,
+            count,
+            lang
+        );
     }
     Ok(())
 }
@@ -422,7 +445,7 @@ pub fn build_nxp_packages(cfg: &Config, _disc: &Discovery, all: bool, name: Opti
         anyhow::bail!("nxpbuild binary not found at {}", nxpbuild.display());
     }
 
-    let _ = compile_nlt_files(cfg);
+    compile_nlt_files(cfg)?;
     let sign_key = std::env::var("NEODOS_PACKAGE_KEY")
         .or_else(|_| std::env::var("NEODOS_PACKAGE_KEY_FILE").map(|p| format!("@{}", p)))
         .ok();
@@ -460,21 +483,13 @@ pub fn build_nxp_packages(cfg: &Config, _disc: &Discovery, all: bool, name: Opti
             cmd.arg(&nxp_output);
             cmd.arg("--manifest").arg(&toml_path);
             cmd.arg("--include").arg(format!("{}.nxe", project.name));
-            for locale in ["en-US", "es-ES", "ca-ES"] {
-                let src = cfg
-                    .neodos_root
-                    .join("data")
-                    .join("locale")
-                    .join(locale)
-                    .join(format!("{}.nlt", project.name));
-                if src.exists() {
-                    cmd.arg("--add").arg(format!(
-                        "resources/locale/{}/{}.nlt={}",
-                        locale,
-                        project.name,
-                        src.display()
-                    ));
-                }
+            for (locale, src) in crate::nlt_layout::available_nlt_catalogs(&cfg.neodos_root, &project.name) {
+                cmd.arg("--add").arg(format!(
+                    "resources/locale/{}/{}.nlt={}",
+                    locale,
+                    project.name,
+                    src.display()
+                ));
             }
             let mut app_resources = Vec::new();
             collect_app_resources(&project.dir, "resources", &mut app_resources);
@@ -608,5 +623,66 @@ mod tests {
         r.nem_drivers = vec![("rtc".into(), false)];
         assert_eq!(r.failures(), vec!["userbin:b", "nxl:libmath", "nem:rtc"]);
         assert!(!r.is_success());
+    }
+
+    #[cfg(unix)]
+    fn setup_mock_nltc(tag: &str, fail: bool) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "neodev-nlt-build-{}-{}-{}",
+            std::process::id(),
+            tag,
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("tools/nltc/target/debug/nltc");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        let script = if fail {
+            "#!/bin/sh\necho 'mock nltc failure' >&2\nexit 3\n"
+        } else {
+            "#!/bin/sh\ncp \"$1\" \"$2\" || exit 1\n"
+        };
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        root
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compile_nlt_files_writes_target_nlt_and_mirrors_legacy() {
+        let root = setup_mock_nltc("ok", false);
+        let src = root.join("userbin/demo/locale/en-US.toml");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, "hello = 'world'").unwrap();
+        let lsrc = root.join("data/locale/es-ES/legacy.toml");
+        std::fs::create_dir_all(lsrc.parent().unwrap()).unwrap();
+        std::fs::write(&lsrc, "hola = 'mundo'").unwrap();
+
+        let cfg = Config::default(&root);
+        compile_nlt_files(&cfg).unwrap();
+
+        let out = crate::nlt_layout::compiled_nlt_path(&root, "en-US", "demo");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "hello = 'world'");
+        assert_eq!(
+            std::fs::read_to_string(crate::nlt_layout::compiled_nlt_path(&root, "es-ES", "legacy")).unwrap(),
+            "hola = 'mundo'"
+        );
+        assert_eq!(std::fs::read_to_string(root.join("data/locale/es-ES/legacy.nlt")).unwrap(), "hola = 'mundo'");
+        assert!(!root.join("userbin/demo/locale/en-US.nlt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compile_nlt_files_propagates_nltc_failure_and_missing_output() {
+        let root = setup_mock_nltc("fail", true);
+        let src = root.join("userbin/demo/locale/en-US.toml");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, "a = 1").unwrap();
+        let cfg = Config::default(&root);
+        assert!(compile_nlt_files(&cfg).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

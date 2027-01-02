@@ -44,6 +44,16 @@ returning exit code 0.
 `neodev image` without `--no-build` also propagates NLT/kernel/bootloader build
 errors and fails if `kernel.elf` or `bootloader.efi` are missing after building.
 
+### NLT catalogs
+
+NLT sources are discovered from `userbin/<app>/locale/<lang>.toml` and
+`tools/<app>/locale/<lang>.toml`, with legacy `data/locale/<lang>/<app>.toml` as
+fallback. They compile with `nltc` into `target/nlt/<lang>/<app>.nlt` before
+building `.NXE` binaries (so `embed_catalogs!` embeds fresh catalogs) and before
+packaging `.nxp` packages (which bundle them under
+`resources/locale/<lang>/<app>.nlt`). Legacy `data/locale` sources also keep a
+`.nlt` copy next to the `.toml` for older checkouts.
+
 ### NEM drivers (`--nem`)
 
 NEM driver crates live in `drivers/<dir>/` and are discovered through their

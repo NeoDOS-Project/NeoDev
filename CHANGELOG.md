@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.14.0 (2027-01-02)
+
+### Added
+
+- Per-app NLT source layout: `compile_nlt_files` now discovers
+  `userbin/<app>/locale/<lang>.toml` and `tools/<app>/locale/<lang>.toml` and
+  compiles them to `target/nlt/<lang>/<app>.nlt` (build output tree instead of
+  source directories). Per-app sources take precedence over legacy
+  `data/locale/<lang>/<app>.toml` files when both exist.
+- `build_nxp_packages` adds every language compiled into `target/nlt/<lang>/`
+  for an app (not just hardcoded `en-US`/`es-ES`/`ca-ES`) under
+  `resources/locale/<lang>/<app>.nlt`.
+
+### Changed
+
+- Legacy `data/locale/<lang>/<app>.toml` sources are still supported for
+  compatibility: they compile to `target/nlt/<lang>/<app>.nlt` and also mirror
+  `data/locale/<lang>/<app>.nlt` next to the TOML for older `embed_catalogs!`
+  macros. `pack_locale_catalogs` (`collect_files`) reads `target/nlt` first
+  and falls back per language to `data/locale`.
+- `build_nxp_packages` now propagates `compile_nlt_files` errors (`?`) instead
+  of discarding them with `let _ =`, and fails if `nltc` exits 0 without
+  producing the output `.nlt` file.
+- Removed `neolocale` from the legacy `tools_nxe` image binary list (it is a
+  host-only tool in `tools/neolocale`, not a Ring 3 `.NXE`).
+
 ## v0.13.2 (2027-01-02)
 
 ### Fixed
