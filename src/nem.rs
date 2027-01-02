@@ -598,7 +598,13 @@ mod tests {
     fn compile_and_pack_produces_nem_and_cleans_up_on_failure() {
         let d = temp_dir("compile");
         std::fs::create_dir_all(d.join("src")).unwrap();
-        let m = write_manifest(&d, "[package.metadata.nem]\nname = \"ctestdrv\"\n");
+        // Use the host Linux target (always installed with rustc) rather than
+        // the bare-metal default so `cargo test` also passes on clean hosts/CI
+        // runners without the `x86_64-unknown-none` target installed.
+        let m = write_manifest(
+            &d,
+            "[package.metadata.nem]\nname = \"ctestdrv\"\ntarget = \"x86_64-unknown-linux-gnu\"\n",
+        );
         let cfg = NemConfig::from_manifest(&m).unwrap().unwrap();
         let out = d.join("out");
 
