@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.13.2 (2027-01-02)
+
+### Fixed
+
+- `neodev clean --nem` and `neodev clean --all` now remove all leftover
+  `nem_drivers_<PID>` directories under `std::env::temp_dir()` instead of only
+  the directory matching the `clean` process's own PID, which left previous
+  builds behind in `/tmp` forever (NeoDev #90). Only real directories named
+  `nem_drivers_<digits>` are removed (never files, symlinks or look-alike
+  names), and removal errors fail `neodev clean` instead of being discarded.
+
 ## v0.13.1 (2027-01-02)
 
 ### Fixed
